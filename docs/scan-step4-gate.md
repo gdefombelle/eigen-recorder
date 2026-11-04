@@ -12,6 +12,11 @@
 
 ## État réel au 2026-11-04 (décision de Gabriel : on boucle sans passer le gate)
 
+**Test manuel de Gabriel, 2026-11-04 (après envoi de la 1.2 à Apple)** : le scan fonctionne **sur iPhone (app) et en Web/PWA**, constat « OK ».
+Ce sont des essais d'usage, pas des mesures : l'analyse du fichier audio exporté, le transcript du comptage, le `session_hello`
+serveur et le mode Local seulement restent non mesurés. Le micro du record pendant la caméra en PWA a été constaté OK à l'usage ;
+l'avertissement `audioHealth` reste le filet de sécurité.
+
 **Prouvé** (iPhone, mode Stream, record en cours, scans d'une page, mesures du panneau « Scan spike », aujourd'hui retiré) :
 - horloge audio de l'app = temps réel (+13 134 ms pour +13 135 ms ; +11 724 ms pour +11 724 ms) ;
 - flux resté `streaming`, frames envoyées au rythme attendu (41 pour ~40 ; 36 pour ~37) ;
@@ -28,7 +33,7 @@
 - **transcript du comptage** continu autour des scans (mode Stream) ;
 - **un seul `session_hello`** côté serveur (pas de reconnexion du WebSocket) ;
 - **mode « Local seulement »** (micro natif) ;
-- **scanner web (PWA)** : voir la section suivante. Jamais essayé sur un iPhone en PWA installée ;
+- **scanner web (PWA)** : voir la section suivante. essayé à l'usage par Gabriel sur iPhone en PWA (OK, voir plus haut), sans mesure ;
 - sur appareil : recompression sous 25 Mo, mémoire sur 10 pages, nettoyage des temporaires, reprise depuis l'arrière-plan, envoi hors ligne puis reconnexion (ces deux derniers ne sont couverts que par des tests automatisés) ;
 - le faux échec du « mode avion » (flux déjà à l'arrêt avant le scan) est classé non applicable.
 
