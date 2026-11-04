@@ -1,15 +1,15 @@
-# Eigen Pocket 1.1 (build 6) : préparation App Store
+# Eigen Pocket 1.2 (build 6) : préparation App Store
 
-Statut au 2026-11-04 (fin de journée). Version 1.1, build 6. Les derniers commits (scanner web PWA, privacy, correctif du manifeste)
+Statut au 2026-11-04 (fin de journée). Version 1.2, build 6. Les derniers commits (scanner web PWA, privacy, correctif du manifeste)
 sont locaux tant que `git push` n'a pas été fait. Le gate du scan n'a pas été passé (risques acceptés : `docs/scan-step4-gate.md`).
 
 ## 1. Avant d'archiver
-- [x] Version 1.1, build 6 (`MARKETING_VERSION`, `CURRENT_PROJECT_VERSION`), `ITSAppUsesNonExemptEncryption = false`
+- [x] Version 1.2, build 6 (`MARKETING_VERSION`, `CURRENT_PROJECT_VERSION`), `ITSAppUsesNonExemptEncryption = false`
 - [x] `npm run cap:sync` et build Release iPhone (sans signature) réussis ; 435 tests, 0 erreur svelte-check
 - [x] `PrivacyInfo.xcprivacy` (les deux copies) : audio, position précise, photos/vidéos et autre contenu utilisateur, tous **liés**, sans suivi
 - [x] **Correctif** : ce fichier n'était pas copié dans l'app (absent des ressources du projet) ; vérifié présent dans une archive Release
 - [x] Texte du micro corrigé (Stream = envoi en direct)
-- [x] Archive Release iPhone générée et vérifiée en local (1.1, build 6, manifeste de confidentialité présent) ; elle n'est pas envoyée
+- [x] Archive Release iPhone générée et vérifiée en local (1.2, build 6, manifeste de confidentialité présent) ; elle n'est pas envoyée
 - [ ] `git push`
 - [ ] Xcode : « Any iOS Device (arm64) » → Product → Archive → Distribute App → App Store Connect
 - [ ] Ne pas supprimer l'app sur l'iPhone avant d'installer un build de test (sessions locales non envoyées)
