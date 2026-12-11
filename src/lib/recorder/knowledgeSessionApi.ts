@@ -643,6 +643,37 @@ export async function registerKnowledgeSessionDevice(
  *  Only call for Flow A (planned session) when status is 'draft' or 'ready'.
  *  startNow() already returns a recording session — never call start after startNow.
  *  Skip if status is already 'recording'; use resumeKnowledgeSession() for 'paused'. */
+// ── Threads of a session: one main Thread and further Threads it also concerns ──
+
+export interface SessionThreadCard { id: string; title: string; status?: string; workspace_id: string | null; }
+export interface SessionThreads { primary: SessionThreadCard | null; related: SessionThreadCard[]; }
+
+export async function getSessionThreads(sessionId: string): Promise<SessionThreads> {
+  return request<SessionThreads>(`/knowledge-sessions/${sessionId}/threads`);
+}
+
+/** The first Thread becomes the main one; `primary` makes this one the main Thread (roles swap). */
+export async function addSessionThread(sessionId: string, threadId: string, primary = false): Promise<SessionThreads> {
+  return request<SessionThreads>(`/knowledge-sessions/${sessionId}/threads`, {
+    method: 'POST',
+    body: JSON.stringify({ thread_id: threadId, primary }),
+  });
+}
+
+export async function removeSessionThread(sessionId: string, threadId: string): Promise<SessionThreads> {
+  return request<SessionThreads>(`/knowledge-sessions/${sessionId}/threads/${threadId}`, { method: 'DELETE' });
+}
+
+/**
+ * Best effort, after the backend session exists: file it in its further Threads too.
+ * A refused Thread (archived, other Topic) never blocks the recording.
+ */
+export async function attachRelatedThreads(sessionId: string, threadIds: string[] | undefined): Promise<void> {
+  for (const threadId of threadIds ?? []) {
+    try { await addSessionThread(sessionId, threadId); } catch { /* the session stays in its main Thread */ }
+  }
+}
+
 export async function startKnowledgeSession(sessionId: string): Promise<void> {
   await request(`/knowledge-sessions/${sessionId}/start`, { method: 'POST' });
 }

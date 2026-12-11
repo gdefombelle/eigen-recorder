@@ -8,6 +8,10 @@
     createKnowledgeSessionArtifact,
     sendSessionChatMessage,
     getKnowledgeSessionAudioBlob,
+    getSessionThreads,
+    addSessionThread,
+    removeSessionThread,
+    type SessionThreads,
     type LiveStateResponse,
     type KnowledgeSessionMinutes,
     type KnowledgeSessionArtifact,
@@ -22,6 +26,9 @@
   import MicLevelMeter from './MicLevelMeter.svelte';
   import { langStore, t } from '$lib/i18n/index';
   import TranscriptAttachment from './TranscriptAttachment.svelte';
+  import ThreadChips from './ThreadChips.svelte';
+  import { apiGetThreads } from '$lib/auth/api';
+  import type { ThreadOption } from '$lib/recorder/threadChoice';
   import { getAttachmentApi } from '$lib/recorder/attachments/attachmentApi';
   import { interleaveAttachments } from '$lib/recorder/attachments/transcriptTimeline';
   import type { AttachmentRecord } from '$lib/recorder/attachments/types';
@@ -39,6 +46,35 @@
   let { sessionId, title = 'Session', onclose, initialTab = 'room' }: Props = $props();
 
   let activeTab = $state<Tab>(initialTab);
+
+  // Threads of this session (main + further ones), changeable after the recording.
+  // Best effort: offline or signed out, the strip simply stays hidden.
+  let sessionThreads = $state<SessionThreads | null>(null);
+  let threadOptions  = $state<ThreadOption[]>([]);
+  let threadsBusy    = $state(false);
+  let threadsError   = $state('');
+  let threadIds = $derived(sessionThreads ? [sessionThreads.primary?.id, ...sessionThreads.related.map((item) => item.id)].filter((id): id is string => !!id) : []);
+  let threadChoices = $derived.by(() => {
+    const known = new Map(threadOptions.map((item) => [item.id, item]));
+    for (const card of [sessionThreads?.primary, ...(sessionThreads?.related ?? [])]) if (card && !known.has(card.id)) known.set(card.id, card);
+    return [...known.values()];
+  });
+
+  async function loadSessionThreads() {
+    try {
+      const [current, options] = await Promise.all([getSessionThreads(sessionId), apiGetThreads().catch(() => [])]);
+      sessionThreads = current;
+      threadOptions = options;
+    } catch { sessionThreads = null; }
+  }
+
+  async function changeThreads(call: () => Promise<SessionThreads>) {
+    threadsBusy = true;
+    threadsError = '';
+    try { sessionThreads = await call(); }
+    catch (err) { threadsError = err instanceof Error && err.message ? err.message : t().threads.failed; }
+    finally { threadsBusy = false; }
+  }
   let liveState    = $state<LiveStateResponse | null>(null);
   let minutes      = $state<KnowledgeSessionMinutes | null>(null);
   let artifacts    = $state<KnowledgeSessionArtifact[]>([]);
@@ -535,6 +571,7 @@
   }
 
   onMount(() => {
+    void loadSessionThreads();
     sttSupported = isDictationSupported();
     loadAll();
     void loadAttachments();
@@ -554,6 +591,19 @@
     <div class="ws-header-text">
       <span class="ws-eyebrow">SESSION CONTENT</span>
       <h2 class="ws-title">{title}</h2>
+      {#if sessionThreads}
+        <div class="ws-threads">
+          <ThreadChips
+            threads={threadChoices}
+            ids={threadIds}
+            busy={threadsBusy}
+            error={threadsError}
+            onadd={(id) => changeThreads(() => addSessionThread(sessionId, id))}
+            onremove={(id) => changeThreads(() => removeSessionThread(sessionId, id))}
+            onmakemain={(id) => changeThreads(() => addSessionThread(sessionId, id, true))}
+          />
+        </div>
+      {/if}
     </div>
     <!-- Close — 44 × 44 px touch target, high-contrast, respects safe area -->
     <button class="ws-close" onclick={onclose} aria-label="Close panel" type="button">
@@ -954,6 +1004,8 @@
   }
   .ws-eyebrow { display: block; font-size: .6rem; letter-spacing: .18em; font-weight: 700; color: #74bce7; margin-bottom: 2px; }
   .ws-title { font-size: 1rem; font-weight: 600; color: var(--ev-text); margin: 0; line-height: 1.3; }
+  .ws-header-text { flex: 1; min-width: 0; }
+  .ws-threads { margin-top: 8px; }
 
   /* ── Close button — 44 × 44 px minimum, high contrast ─────────────────── */
   .ws-close {

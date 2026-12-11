@@ -180,6 +180,8 @@ export interface LocalKnowledgeSession {
   participants: string[];
   location_label: string | null;
   thread_id?: string | null;
+  /** Further Threads this session also concerns (the main one is thread_id). */
+  related_thread_ids?: string[];
   created_at: string;
   started_at: string | null;
   ended_at: string | null;
@@ -297,6 +299,8 @@ export interface CreateSessionParams {
   project_id?:          string | null;
   workspace_id?:        string | null;
   thread_id?:           string | null;
+  /** Further Threads the session also concerns, filed once the backend session exists. */
+  related_thread_ids?:  string[];
   target_corpus_id?:    string | null;
   knowledge_intent?:    'operate_project' | 'collect_knowledge' | 'personal_note' | 'undecided';
   target_type?:         'project' | 'corpus' | 'inbox';

@@ -37,6 +37,7 @@ import {
   syncKnowledgeSessionFromRecorder,
   registerKnowledgeSessionDevice,
   startKnowledgeSession,
+  attachRelatedThreads,
   resumeKnowledgeSession,
   stopKnowledgeSession,
   stopRecordingDevice,
@@ -786,6 +787,7 @@ export const recorderStore = {
         participants:         params.participants,
         location_label:       params.location_label,
         thread_id:            params.thread_id ?? null,
+        related_thread_ids:   params.related_thread_ids ?? [],
         created_at:           now,
         started_at:           null,
         ended_at:             null,
@@ -889,6 +891,7 @@ export const recorderStore = {
             } else {
               await startKnowledgeSession(knowledgeSessionId);
             }
+            void attachRelatedThreads(knowledgeSessionId, params.related_thread_ids);
 
             const withDevice: LocalKnowledgeSession = {
               ...draft,
@@ -935,6 +938,7 @@ export const recorderStore = {
 
             knowledgeSessionId = started.id;
             roomId             = started.room_id ?? null;
+            void attachRelatedThreads(knowledgeSessionId, params.related_thread_ids);
 
             const deviceRes = await registerKnowledgeSessionDevice(
               knowledgeSessionId,
@@ -1468,6 +1472,7 @@ export const recorderStore = {
         mode: 'online',
       };
       await offlineStorage.saveSession(withBackendContext);
+      if (!resumable) await attachRelatedThreads(created.id, session.related_thread_ids);
       // The backend session now exists: attachments added while "local only" can leave
       // with their real session id, in parallel with the audio chunks below.
       void attachmentsQueueCall((q) => q.kick());

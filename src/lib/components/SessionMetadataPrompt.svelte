@@ -12,6 +12,8 @@
   import { getCurrentPosition, formatCoords } from '$lib/recorder/geolocation';
   import { langStore, t } from '$lib/i18n/index';
   import { authStore, isAuthenticated } from '$lib/auth/auth';
+  import ThreadChips from './ThreadChips.svelte';
+  import { addThread, makeMain, recallThreads, rememberThreads, removeThread } from '$lib/recorder/threadChoice';
 
   let { loading = false, onsubmit, oncancel }: {
     loading?: boolean;
@@ -27,7 +29,9 @@
   let location_label:  string = $state('');
   let threads: RecordableThread[] = $state([]);
   let threadsLoading = $state(false);
-  let selectedThreadId: string | null = $state(null);
+  // Ordered: the first is the main Thread, the others are further Threads the session also concerns.
+  let selectedThreadIds: string[] = $state([]);
+  let selectedThreadId = $derived(selectedThreadIds[0] ?? null);
   let threadsLoadedForToken: string | null = $state(null);
 
   // ── Capture profile (replaces session_type dropdown) ─────────
@@ -275,7 +279,7 @@
     selectedProjectId      = s.project_id ?? null;
     selectedWorkspaceId    = s.workspace_id ?? null;
     selectedTargetCorpusId = s.target_corpus_id ?? null;
-    selectedThreadId        = s.thread_id ?? null;
+    selectedThreadIds       = s.thread_id ? [s.thread_id] : [];
     // session_type is owned by the planned session — no profile picker shown
     selectedProfile   = null;
 
@@ -306,7 +310,7 @@
     selectedProjectId      = null;
     selectedWorkspaceId    = null;
     selectedTargetCorpusId = null;
-    selectedThreadId        = null;
+    selectedThreadIds       = recallThreads(availableThreads);
     pristineTitle        = '';
     pristineSubject      = '';
     pristineAgenda       = '';
@@ -341,7 +345,11 @@
     threadsLoadedForToken = user.token;
     threadsLoading = true;
     apiGetThreads()
-      .then((items) => { threads = items; })
+      .then((items) => {
+        threads = items;
+        // The Dictaphone files the next note where the last one went, until the user changes it.
+        if (!selectedSessionId && !selectedThreadIds.length) selectedThreadIds = recallThreads(availableThreads);
+      })
       .catch(() => { threads = []; })
       .finally(() => { threadsLoading = false; });
     loadRecordableSessions();
@@ -413,6 +421,7 @@
   // Uses all form state already filled in (title, subject, project, etc.) so
   // nothing the user typed is silently discarded.
   function quickRecord() {
+    rememberThreads(selectedThreadIds);
     const now  = new Date();
     const time = now.toLocaleTimeString($langStore === 'fr' ? 'fr-FR' : 'en-US', { hour: '2-digit', minute: '2-digit' });
     onsubmit?.({
@@ -429,6 +438,7 @@
       workspace_id:         selectedWorkspaceId,
       target_corpus_id:     selectedTargetCorpusId,
       thread_id:            selectedThreadId,
+      related_thread_ids:   selectedThreadIds.slice(1),
       knowledge_intent:     selectedTargetCorpusId ? 'operate_project'
                               : selectedProjectId  ? 'operate_project'
                               : 'personal_note',
@@ -445,6 +455,7 @@
   // ── Submit ───────────────────────────────────────────────────
   async function submit() {
     if (!title.trim() && !selectedSessionId) return;
+    rememberThreads(selectedThreadIds);
 
     // For planned sessions, session_type comes from the backend session.
     // For new captures, it comes from the selected profile.
@@ -487,6 +498,7 @@
       workspace_id:         selectedWorkspaceId,
       target_corpus_id:     selectedTargetCorpusId,
       thread_id:            selectedThreadId,
+      related_thread_ids:   selectedThreadIds.slice(1),
       knowledge_intent:     plannedSess
         ? (plannedSess.knowledge_intent ?? undefined)
         : (profile?.knowledge_intent ?? (selectedProjectId ? 'operate_project' : 'undecided')),
@@ -507,6 +519,17 @@
 
   <!-- ── A. Dictaphone / Quick Record ── -->
   <div class="qr-section">
+    {#if $authStore !== null}
+      <!-- Chosen before recording: the Dictaphone starts at once, so the Threads come first. -->
+      <ThreadChips
+        threads={availableThreads}
+        ids={selectedThreadIds}
+        loading={threadsLoading}
+        onadd={(id) => (selectedThreadIds = addThread(selectedThreadIds, id))}
+        onremove={(id) => (selectedThreadIds = removeThread(selectedThreadIds, id))}
+        onmakemain={(id) => (selectedThreadIds = makeMain(selectedThreadIds, id))}
+      />
+    {/if}
     <button type="button" class="quick-rec-btn" onclick={quickRecord} disabled={loading}>
       <div class="qr-badge-row">
         <span class="qr-mode-badge">DICTAPHONE MODE</span>
@@ -696,20 +719,6 @@
         {/if}
       </div>
     </div>
-
-    <!-- ── Explicit Thread destination ── -->
-    {#if $authStore !== null}
-      <div class="form-field">
-        <label for="thread-destination">Thread destination <span style="font-weight:400;opacity:.65">(optional)</span></label>
-        <select id="thread-destination" class="input" bind:value={selectedThreadId} disabled={threadsLoading}>
-          <option value={null}>Let Eigen route automatically</option>
-          {#each availableThreads as thread (thread.id)}
-            <option value={thread.id}>{thread.title}{thread.workspace_id ? '' : ' · Private'}</option>
-          {/each}
-        </select>
-        <small class="field-hint">Choose a pre-created Thread to skip triage. Leave this empty for automatic routing. Create Threads in Eigen Studio.</small>
-      </div>
-    {/if}
 
     <!-- ── Capture profile grid (hidden when a planned session is selected) ── -->
     {#if selectedSessionId === null}
