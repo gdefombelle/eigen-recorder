@@ -50,6 +50,7 @@ vi.mock('./knowledgeSessionApi', () => ({
   syncKnowledgeSessionFromRecorder:  vi.fn(),
   registerKnowledgeSessionDevice:    (...a: unknown[]) => mockRegisterDevice(...a),
   startKnowledgeSession:             vi.fn(),
+  attachRelatedThreads:              vi.fn(async () => {}),
   resumeKnowledgeSession:            vi.fn(),
   stopKnowledgeSession:              vi.fn(),
   stopRecordingDevice:               (...a: unknown[]) => mockStop(...a),
