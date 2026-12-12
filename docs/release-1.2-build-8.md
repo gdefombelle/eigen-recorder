@@ -1,12 +1,12 @@
-# Eigen Pocket 1.2 (build 8): note pour la publication App Store
+# Eigen Pocket 1.2 (build 9): note pour la publication App Store
 
 Note rédigée le 12/12/2026 par la session Claude Code qui a fait les changements.
 Elle sert à l'agent local qui guide Gabriel pour envoyer cette version sur l'App Store.
 
 ## État au moment de la note
 
-- **Version** : 1.2, build 8. Le numéro est déjà monté dans `ios/App/App.xcodeproj/project.pbxproj`
-  (`CURRENT_PROJECT_VERSION = 8`, `MARKETING_VERSION = 1.2`, commit `40b3d73`).
+- **Version** : 1.2, build 9. Le numéro est déjà monté dans `ios/App/App.xcodeproj/project.pbxproj`
+  (`CURRENT_PROJECT_VERSION = 9`, `MARKETING_VERSION = 1.2`, commit `40b3d73`).
   Il ne faut pas le remonter dans Xcode.
 - **Version web** : déployée le 12/12 sur `pocket.eigenvertex.com`.
 - **iOS** : `npm run cap:sync` est fait et réussi (7 plugins Capacitor, `Package.swift` restauré).
