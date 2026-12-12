@@ -12,6 +12,7 @@
 //   • Duplicate client_attachment_id → 200 with the existing record (idempotent).
 
 import { request, requestBlob, uploadMultipart, ApiError, UploadAbortedError } from '$lib/auth/api';
+import { getRecognition } from './recognition';
 import {
   MAX_ATTACHMENT_BYTES,
   type AttachmentApiContract,
@@ -56,6 +57,8 @@ class HttpAttachmentApi implements AttachmentApiContract {
       form.append('sha256', input.sha256);
       form.append('title', input.title);
       if (withCaptureSource && input.captureSource) form.append('capture_source', input.captureSource);
+      // How the server reads the file (OCR / handwriting); servers that predate it ignore the field.
+      form.append('recognition', getRecognition());
       form.append('file', input.file, input.filename);
       const sent = `file "${input.filename}" type=${input.file.type || '(empty)'} size=${input.file.size}B; fields=${[...new Set([...form.keys()])].filter((k) => k !== 'file').join(',')}`;
       return uploadMultipart<AttachmentRecord>(base(input.sessionId), form, { ...opts, sent });

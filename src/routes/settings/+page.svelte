@@ -11,10 +11,17 @@
   import { getBrowserName, isIOS, formatBytes } from '$lib/recorder/utils';
   import { audioEngineStore, setAudioEngine } from '$lib/recorder/audioEngine';
   import { isNative } from '$lib/platform';
+  import { recognitionStore, setRecognition, RECOGNITIONS, type Recognition } from '$lib/recorder/attachments/recognition';
 
   $: _auth  = $authStore;
   $: _lang  = $langStore;
   $: store  = $recorderStore;
+  // `lang` is passed so the labels re-render when the language changes.
+  const recognitionLabel = (mode: Recognition, lang: Lang): string => {
+    void lang;
+    const tr = t().settings;
+    return { auto: tr.recognitionAuto, ocr: tr.recognitionOcr, hwr: tr.recognitionHwr, off: tr.recognitionOff }[mode];
+  };
   // Session presence, NOT access-token freshness. isAuthenticated() goes false
   // the moment the 15-minute access token lapses, which had Settings showing
   // "Sign in to sync" while Home showed the same user as signed in — two
@@ -247,6 +254,21 @@
           </select>
         </div>
         <p class="s-help">{t().settings.chunkDurationHelp}</p>
+      </section>
+
+      <!-- ── Reading attachments (OCR / handwriting) ── -->
+      <section class="s-section">
+        <p class="s-eyebrow">{t().settings.recognitionSection}</p>
+        <div class="lang-row">
+          {#each RECOGNITIONS as mode (mode)}
+            <button
+              class="lang-btn"
+              class:active={$recognitionStore === mode}
+              on:click={() => setRecognition(mode)}
+            >{recognitionLabel(mode, $langStore)}</button>
+          {/each}
+        </div>
+        <p class="s-help">{t().settings.recognitionHelp}</p>
       </section>
 
       <!-- ── Audio engine (iOS native only) ── -->

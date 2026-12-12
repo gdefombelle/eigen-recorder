@@ -113,7 +113,7 @@ describe('httpAttachmentApi.upload — multipart construction, photo vs document
   it('a photo and a document carry the same fields, in the same order, with the file LAST', async () => {
     const photo = await build({ file: new Blob(['jpg'], { type: 'image/jpeg' }), filename: 'photo-1000.jpg' });
     const doc = await build({ file: new Blob(['%PDF'], { type: 'application/pdf' }), filename: 'devis piano.pdf' });
-    const expected = ['client_attachment_id', 'start_offset_ms', 'sha256', 'title', 'file'];
+    const expected = ['client_attachment_id', 'start_offset_ms', 'sha256', 'title', 'recognition', 'file'];
     expect([...photo.keys()]).toEqual(expected);
     expect([...doc.keys()]).toEqual(expected);
   });
@@ -135,8 +135,9 @@ describe('httpAttachmentApi.upload — scans (capture_source)', () => {
   it('sends capture_source=scan before the file, and nothing for an ordinary attachment', async () => {
     mockUpload.mockResolvedValue({});
     await sendScan();
-    expect([...formAt(0).keys()]).toEqual(['client_attachment_id', 'start_offset_ms', 'end_offset_ms', 'sha256', 'title', 'capture_source', 'file']);
+    expect([...formAt(0).keys()]).toEqual(['client_attachment_id', 'start_offset_ms', 'end_offset_ms', 'sha256', 'title', 'capture_source', 'recognition', 'file']);
     expect(formAt(0).get('capture_source')).toBe('scan');
+    expect(formAt(0).get('recognition')).toBe('auto');
     expect(formAt(0).get('end_offset_ms')).toBe('71000');
     await httpAttachmentApi.upload(input());
     expect(formAt(1).has('capture_source')).toBe(false);
@@ -185,7 +186,7 @@ describe('httpAttachmentApi.upload — request summary for diagnostics', () => {
     mockUpload.mockResolvedValueOnce({});
     await httpAttachmentApi.upload(input({ file: new Blob(['%PDF-1.4'], { type: '' }), filename: 'devis piano.pdf', endOffsetMs: 12_000 }));
     const opts = mockUpload.mock.calls[0][2] as { sent: string };
-    expect(opts.sent).toBe('file "devis piano.pdf" type=(empty) size=8B; fields=client_attachment_id,start_offset_ms,end_offset_ms,sha256,title');
+    expect(opts.sent).toBe('file "devis piano.pdf" type=(empty) size=8B; fields=client_attachment_id,start_offset_ms,end_offset_ms,sha256,title,recognition');
   });
 });
 
