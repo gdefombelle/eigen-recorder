@@ -9,8 +9,10 @@ Usage:
 Common overrides:
   SERVER=gabriel@10.10.10.1 ./scripts/deploy.sh
   HOST_PORT=3301 ./scripts/deploy.sh
+  BUILD_ON_SERVER=false ./scripts/deploy.sh   # build with Docker on this machine
 
 Notes:
+  - The image is built on the server by default (no local Docker needed)
   - Default service name  : eigenvertex_recorder
   - Default app bind      : 127.0.0.1:3301 -> container:3000
   - Default env file      : /home/gabriel/eigenvertex-recorder.env
@@ -30,6 +32,8 @@ fi
 SERVICE_NAME="${SERVICE_NAME:-eigenvertex_recorder}"
 SERVER="${SERVER:-${REMOTE_SERVER:-gabriel@10.10.10.1}}"
 PLATFORM="${PLATFORM:-linux/amd64}"
+BUILD_ON_SERVER="${BUILD_ON_SERVER:-true}"
+SOURCE_TARBALL="${SERVICE_NAME}_source.tar.gz"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -56,26 +60,43 @@ echo "Env file    : $ENV_FILE"
 echo "Bind        : $HOST_BIND_IP:$HOST_PORT → $CONTAINER_PORT"
 echo "Network     : ${NETWORK:-none}"
 
-echo "Building Docker image ($PLATFORM)"
-docker build \
-    --platform "$PLATFORM" \
-    -t "$IMAGE_TAG" \
-    -f Dockerfile \
-    .
-
-echo "Saving image to tarball"
-docker save "$IMAGE_TAG" | gzip > "$TARBALL"
-
-echo "Uploading to $SERVER"
 ssh "$SERVER" "mkdir -p '$REMOTE_DIR'"
-scp "$TARBALL" "$SERVER:$REMOTE_DIR/"
-rm -f "$TARBALL"
+
+if [ "$BUILD_ON_SERVER" = "true" ]; then
+    echo "Packaging source for server-side Docker build"
+    rm -f "$SOURCE_TARBALL"
+    COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "$SOURCE_TARBALL" \
+        .dockerignore Dockerfile nginx.conf \
+        package.json package-lock.json \
+        svelte.config.js tsconfig.json vite.config.ts capacitor.config.ts \
+        src static
+    echo "Uploading source to $SERVER"
+    scp "$SOURCE_TARBALL" "$SERVER:$REMOTE_DIR/"
+    rm -f "$SOURCE_TARBALL"
+else
+    echo "Building Docker image locally ($PLATFORM)"
+    docker build \
+        --platform "$PLATFORM" \
+        -t "$IMAGE_TAG" \
+        -f Dockerfile \
+        .
+
+    echo "Saving image to tarball"
+    docker save "$IMAGE_TAG" | gzip > "$TARBALL"
+
+    echo "Uploading to $SERVER"
+    scp "$TARBALL" "$SERVER:$REMOTE_DIR/"
+    rm -f "$TARBALL"
+fi
 
 echo "Deploying on server"
 ssh "$SERVER" \
     "SERVICE_NAME='$SERVICE_NAME' \
      IMAGE_TAG='$IMAGE_TAG' \
      TARBALL='$TARBALL' \
+     SOURCE_TARBALL='$SOURCE_TARBALL' \
+     BUILD_ON_SERVER='$BUILD_ON_SERVER' \
+     PLATFORM='$PLATFORM' \
      REMOTE_DIR='$REMOTE_DIR' \
      ENV_FILE='$ENV_FILE' \
      NETWORK='$NETWORK' \
@@ -96,9 +117,18 @@ if [ ! -f "$ENV_FILE" ]; then
     touch "$ENV_FILE"
 fi
 
-echo "Loading Docker image"
-gunzip -f "$TARBALL"
-docker load < "${SERVICE_NAME}.tar"
+if [ "$BUILD_ON_SERVER" = "true" ]; then
+    echo "Building Docker image on server ($PLATFORM)"
+    rm -rf source
+    mkdir -p source
+    tar -xzf "$SOURCE_TARBALL" -C source
+    rm -f "$SOURCE_TARBALL"
+    (cd source && docker build --platform "$PLATFORM" -t "$IMAGE_TAG" -f Dockerfile .)
+else
+    echo "Loading Docker image"
+    gunzip -f "$TARBALL"
+    docker load < "${SERVICE_NAME}.tar"
+fi
 
 network_args=()
 if [ -n "$NETWORK" ]; then
