@@ -6,22 +6,18 @@ Elle sert à l'agent local qui guide Gabriel pour envoyer cette version sur l'Ap
 ## État au moment de la note
 
 - **Version** : 1.2, build 9. Le numéro est déjà monté dans `ios/App/App.xcodeproj/project.pbxproj`
-  (`CURRENT_PROJECT_VERSION = 9`, `MARKETING_VERSION = 1.2`, commit `40b3d73`).
+  (`CURRENT_PROJECT_VERSION = 9`, `MARKETING_VERSION = 1.2`, commit `347b2f3`).
   Il ne faut pas le remonter dans Xcode.
 - **Version web** : déployée le 12/12 sur `pocket.eigenvertex.com`.
-- **iOS** : `npm run cap:sync` est fait et réussi (7 plugins Capacitor, `Package.swift` restauré).
-- **Attention** : la phrase d'accord et la correction de l'écran allumé sont arrivées après
-  la préparation du build 8. Si le build 8 est déjà envoyé à Apple, il faut un build 9 :
-  monter `CURRENT_PROJECT_VERSION` à 9, refaire `npm run cap:sync`, archiver, envoyer.
-- **Reste à faire** : `npx cap open ios`, choisir Any iOS Device, faire l'archive, l'envoyer
+- **Envois à Apple** : aucun pour la 1.2. Les builds 7 et 8 ont été préparés mais jamais
+  envoyés ; on passe directement au build 9, ce qui est permis.
+- **Reste à faire** : `npm run cap:sync`, puis `npx cap open ios`, choisir Any iOS Device, faire l'archive, l'envoyer
   sur App Store Connect, remplir la fiche et soumettre.
 - **Dépendance serveur** : la transcription des pièces jointes ne fonctionne qu'une fois le
   backend EigenVertex déployé (commit `cc4d965`). Si un relecteur Apple teste avant,
   le réglage apparaît mais rien n'est lu. Ce n'est pas bloquant, l'app ne plante pas.
-- **Build 7** : il a été préparé le 11/12. Je ne sais pas s'il a été envoyé à Apple.
-  À vérifier dans App Store Connect : c'est le build 8 qu'il faut soumettre.
 
-## Contenu de la version 1.2 (builds 7 et 8)
+## Contenu de la version 1.2 (build 9)
 
 ### 1. Plusieurs Threads par session (`aac3517`, build 7)
 
