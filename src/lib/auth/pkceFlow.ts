@@ -629,7 +629,6 @@ async function _startNativePkceLogin(): Promise<EVUser> {
 
       App.addListener('appUrlOpen', async ({ url }: { url: string }) => {
         console.log('[PKCE] appUrlOpen fired', {
-          url,
           matchesScheme: url.startsWith(NATIVE_REDIRECT_URI),
           alreadyHandled: handled,
         });

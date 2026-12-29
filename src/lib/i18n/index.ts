@@ -91,6 +91,7 @@ const translations = {
       audioEngineWebHelp:      'MediaRecorder · même moteur que la version web et PWA.',
     },
     recorder: {
+      visitBusy:         'Un enregistrement est en cours. Terminez-le, puis revenez depuis PyTune.',
       newSession:        'Nouvelle session',
       joinSession:       'Rejoindre',
       recentSessions:    'Sessions récentes',
@@ -313,6 +314,7 @@ const translations = {
       audioEngineWebHelp:      'MediaRecorder · same engine as the web and PWA versions.',
     },
     recorder: {
+      visitBusy:         'A recording is in progress. Finish it, then return from PyTune.',
       newSession:        'New session',
       joinSession:       'Join',
       recentSessions:    'Recent sessions',

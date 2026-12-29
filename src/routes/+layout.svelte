@@ -7,6 +7,8 @@
   import { silentRefresh, startAuthLifecycle } from '$lib/auth/pkceFlow';
   import { loadConfig } from '$lib/auth/config';
   import { loadLang, langStore, t } from '$lib/i18n/index';
+  import { isIOS } from '$lib/platform';
+  import { parseVisitLink, visitBlocked, type VisitRequest } from '$lib/visits';
   import { page } from '$app/stores';
 
   // vite-plugin-pwa does not auto-inject the manifest <link> or the SW
@@ -20,6 +22,26 @@
 
   const manifestLinkTag = pwaInfo?.webManifest?.linkTag ?? '';
   useRegisterSW({ immediate: true });
+
+  let pendingVisit: VisitRequest | null = null;
+  let notice = $state('');
+  let noticeTimer: ReturnType<typeof setTimeout>;
+
+  function showNotice(message: string) {
+    clearTimeout(noticeTimer);
+    notice = message;
+    noticeTimer = setTimeout(() => { notice = ''; }, 6000);
+  }
+
+  function receiveLink({ url }: { url: string }) {
+    const request = parseVisitLink(url);
+    if (!request) return;
+    if (visitBlocked($recorderStore.state)) {
+      showNotice(t().recorder.visitBusy);
+      return;
+    }
+    pendingVisit = request;
+  }
 
   onMount(() => {
     loadConfig();
@@ -41,7 +63,15 @@
     })();
 
     // Re-validate on every return to the foreground (iOS resume / tab focus).
-    return startAuthLifecycle();
+    const stopAuth = startAuthLifecycle();
+    const listener = isIOS()
+      ? import('@capacitor/app').then(({ App }) => App.addListener('appUrlOpen', receiveLink))
+      : null;
+    return () => {
+      stopAuth();
+      clearTimeout(noticeTimer);
+      void listener?.then(handle => handle.remove());
+    };
   });
 
   let currentPath = $derived($page.url.pathname);
@@ -70,6 +100,9 @@
 
 <div class="app-shell">
   {@render children()}
+  {#if notice}
+    <div class="visit-notice" role="status">{notice}</div>
+  {/if}
 
   {#if !hideNav}
     <nav class="bottom-nav">
@@ -95,6 +128,19 @@
     flex-direction: column;
     height: 100dvh;
     overflow: hidden;
+  }
+
+  .visit-notice {
+    position: fixed;
+    z-index: 1000;
+    inset: calc(env(safe-area-inset-top, 0px) + var(--sp-3)) var(--sp-4) auto;
+    padding: var(--sp-4);
+    border-radius: var(--radius-md);
+    background: var(--bg-card);
+    color: var(--ev-text);
+    border: 1px solid var(--ev-blue);
+    box-shadow: var(--shadow-md);
+    pointer-events: none;
   }
 
   .bottom-nav {

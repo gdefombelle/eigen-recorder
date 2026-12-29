@@ -14,6 +14,26 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     var window: UIWindow?
 
+    // The pinned Capacitor Swift package (8.3.4) predates SceneDelegateProxy.
+    // Use the same one-shot delivery on capacitorViewDidAppear, once the App
+    // plugin is listening. UIKit still creates the window from Main.storyboard.
+    private var launchURLs = Set<UIOpenURLContext>()
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard !connectionOptions.urlContexts.isEmpty else { return }
+        launchURLs = connectionOptions.urlContexts
+        NotificationCenter.default.addObserver(self, selector: #selector(deliverLaunchURL),
+                                               name: .capacitorViewDidAppear, object: nil)
+    }
+
+    @objc private func deliverLaunchURL() {
+        NotificationCenter.default.removeObserver(self, name: .capacitorViewDidAppear, object: nil)
+        guard let scene = window?.windowScene else { return }
+        let contexts = launchURLs
+        launchURLs.removeAll()
+        self.scene(scene, openURLContexts: contexts)
+    }
+
     func sceneDidDisconnect(_ scene: UIScene) {}
     func sceneDidBecomeActive(_ scene: UIScene) {}
     func sceneWillResignActive(_ scene: UIScene) {}
