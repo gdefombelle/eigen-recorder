@@ -1,5 +1,7 @@
 // ===== EIGEN POCKET — TYPES =====
 
+import type { VisitReference } from '$lib/visits';
+
 // ── Canonical backend session types (6 values — maps to KnowledgeSessionCanonicalType enum) ──
 // These are the only values the EigenVertex backend accepts. Any other value → 422.
 export type KnowledgeSessionType =
@@ -156,6 +158,7 @@ export type RecorderState =
   | 'error';
 
 export interface SessionMetadata {
+  external_visit?:   VisitReference & { source: 'pytune' };
   recorded_offline:  boolean;
   device_name:       string;
   browser?:          string;
@@ -278,6 +281,7 @@ export interface RecorderStoreState {
 }
 
 export interface CreateSessionParams {
+  visit?:               VisitReference;
   title:                string;
   session_type:         KnowledgeSessionType;
   subject:              string;

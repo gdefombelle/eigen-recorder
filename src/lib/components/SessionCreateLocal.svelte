@@ -3,8 +3,10 @@
   import { recorderStore } from '$lib/recorder/recorderStore';
   import SessionMetadataPrompt from './SessionMetadataPrompt.svelte';
   import type { CreateSessionParams } from '$lib/recorder/types';
+  import { t } from '$lib/i18n/index';
+  import type { VisitDraft } from '$lib/visits';
 
-  let { oncancel }: { oncancel?: () => void } = $props();
+  let { visit, oncancel }: { visit?: VisitDraft; oncancel?: () => void } = $props();
 
   let isOnline = $derived($recorderStore.isOnline);
 
@@ -59,7 +61,7 @@
       <svg width="15" height="15" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M9 3L4 7.5 9 12"/>
       </svg>
-      Back
+      {t().recorder.sessionBack}
     </button>
 
     <div class="brand">
@@ -79,13 +81,13 @@
 
     <div class="conn-badge" class:online={isOnline} class:offline={!isOnline}>
       <span class="conn-dot"></span>
-      {isOnline ? 'Online' : 'Offline'}
+      {isOnline ? t().common.online : t().common.offline}
     </div>
   </nav>
 
   <!-- ── Page title ── -->
   <div class="page-title-row">
-    <h2>New Session</h2>
+    <h2>{t().recorder.newSession}</h2>
   </div>
 
   {#if error}
@@ -106,6 +108,7 @@
 
   <SessionMetadataPrompt
     {loading}
+    {visit}
     onsubmit={handleSubmit}
     oncancel={() => oncancel?.()}
   />

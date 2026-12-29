@@ -8,7 +8,9 @@
   import { loadConfig } from '$lib/auth/config';
   import { loadLang, langStore, t } from '$lib/i18n/index';
   import { isIOS } from '$lib/platform';
-  import { parseVisitLink, visitBlocked, type VisitRequest } from '$lib/visits';
+  import { afterNavigate, goto } from '$app/navigation';
+  import { offlineStorage } from '$lib/recorder/offlineStorage';
+  import { parseVisitLink, setVisitContext, visitBlocked, visitDestination, type VisitDraft, type VisitRequest } from '$lib/visits';
   import { page } from '$app/stores';
 
   // vite-plugin-pwa does not auto-inject the manifest <link> or the SW
@@ -23,6 +25,13 @@
   const manifestLinkTag = pwaInfo?.webManifest?.linkTag ?? '';
   useRegisterSW({ immediate: true });
 
+  const visit = $state({ draft: null as VisitDraft | null, localOnly: false });
+  setVisitContext(visit);
+  afterNavigate(({ to }) => {
+    if (to?.url.pathname !== '/recorder/new') visit.draft = null;
+    if (to?.url.pathname !== '/recorder/offline') visit.localOnly = false;
+  });
+
   let pendingVisit: VisitRequest | null = null;
   let notice = $state('');
   let noticeTimer: ReturnType<typeof setTimeout>;
@@ -33,14 +42,33 @@
     noticeTimer = setTimeout(() => { notice = ''; }, 6000);
   }
 
-  function receiveLink({ url }: { url: string }) {
+  async function receiveLink({ url }: { url: string }) {
     const request = parseVisitLink(url);
     if (!request) return;
+    pendingVisit = null;
     if (visitBlocked($recorderStore.state)) {
       showNotice(t().recorder.visitBusy);
       return;
     }
     pendingVisit = request;
+    try {
+      const sessions = await offlineStorage.getAllSessions();
+      if (pendingVisit !== request) return;
+      if (visitBlocked($recorderStore.state)) {
+        showNotice(t().recorder.visitBusy);
+        return;
+      }
+      const target = visitDestination(request, sessions);
+      visit.draft = target.draft;
+      visit.localOnly = target.localOnly;
+      notice = '';
+      await goto(target.path);
+      if (pendingVisit === request && target.localOnly) showNotice(t().recorder.visitMissing);
+    } catch {
+      if (pendingVisit === request) showNotice(t().recorder.visitUnavailable);
+    } finally {
+      if (pendingVisit === request) pendingVisit = null;
+    }
   }
 
   onMount(() => {
@@ -68,6 +96,7 @@
       ? import('@capacitor/app').then(({ App }) => App.addListener('appUrlOpen', receiveLink))
       : null;
     return () => {
+      pendingVisit = null;
       stopAuth();
       clearTimeout(noticeTimer);
       void listener?.then(handle => handle.remove());

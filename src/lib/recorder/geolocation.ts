@@ -18,14 +18,14 @@ export interface GeolocationResult {
   error:    string | null;
 }
 
-export async function getCurrentPosition(): Promise<GeolocationResult> {
+export async function getCurrentPosition(maximumAge = 300_000): Promise<GeolocationResult> {
   if (isNative()) {
-    return getNativePosition();
+    return getNativePosition(maximumAge);
   }
-  return getWebPosition();
+  return getWebPosition(maximumAge);
 }
 
-async function getNativePosition(): Promise<GeolocationResult> {
+async function getNativePosition(maximumAge: number): Promise<GeolocationResult> {
   try {
     const perm = await Geolocation.requestPermissions();
     if (perm.location !== 'granted' && perm.coarseLocation !== 'granted') {
@@ -34,7 +34,7 @@ async function getNativePosition(): Promise<GeolocationResult> {
     const pos = await Geolocation.getCurrentPosition({
       enableHighAccuracy: false,
       timeout: 10000,
-      maximumAge: 300_000,
+      maximumAge,
     });
     return {
       position: {
@@ -50,7 +50,7 @@ async function getNativePosition(): Promise<GeolocationResult> {
   }
 }
 
-function getWebPosition(): Promise<GeolocationResult> {
+function getWebPosition(maximumAge: number): Promise<GeolocationResult> {
   if (typeof navigator === 'undefined' || !navigator.geolocation) {
     return Promise.resolve({ position: null, error: 'Geolocation not supported' });
   }
@@ -66,7 +66,7 @@ function getWebPosition(): Promise<GeolocationResult> {
         error: null,
       }),
       (err) => resolve({ position: null, error: err.message }),
-      { enableHighAccuracy: false, timeout: 14000, maximumAge: 300_000 },
+      { enableHighAccuracy: false, timeout: 14000, maximumAge },
     );
   });
 }

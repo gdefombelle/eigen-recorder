@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseVisitLink, visitBlocked } from './visits';
+import { parseVisitLink, visitBlocked, visitDestination } from './visits';
 
 const id = '01949746-d859-753b-a689-476e2758ea97';
 const scheme = 'eigenvertex-recorder://';
@@ -48,5 +48,27 @@ describe('PyTune visit links', () => {
     }
     expect(visitBlocked('idle')).toBe(false);
     expect(visitBlocked('stopped_local')).toBe(false);
+  });
+});
+
+describe('local visit lookup', () => {
+  const request = parseVisitLink(link)!;
+  const open = { action: 'open', id } as const;
+  const metadata = { device_name: 'test', recorded_offline: true, external_visit: { source: 'pytune', id } } as const;
+
+  it('prepares only the first time and reopens the most recent local match thereafter', () => {
+    expect(visitDestination(request, [])).toEqual({ path: '/recorder/new', draft: request, localOnly: false });
+    const sessions = [
+      { local_session_id: 'other', metadata: { ...metadata, external_visit: undefined } },
+      { local_session_id: 'latest', metadata },
+      { local_session_id: 'early', metadata },
+    ];
+    const target = { path: '/recorder/session/latest', draft: null, localOnly: false };
+    expect(visitDestination(request, sessions)).toEqual(target);
+    expect(visitDestination(open, sessions)).toEqual(target);
+  });
+
+  it('shows only the local archive when the visit is missing', () => {
+    expect(visitDestination(open, [])).toEqual({ path: '/recorder/offline', draft: null, localOnly: true });
   });
 });

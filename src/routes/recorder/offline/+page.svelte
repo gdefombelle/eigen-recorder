@@ -7,6 +7,9 @@
   import OfflineSessionsList from '$lib/components/OfflineSessionsList.svelte';
   import { formatBytes } from '$lib/recorder/utils';
 
+  import { getVisitContext } from '$lib/visits';
+
+  const visit = getVisitContext();
   let store = $derived($recorderStore);
 
   let totalBytes   = $state(0);
@@ -72,7 +75,7 @@
     <div class="content">
       <!-- Sessions list -->
       <div class="list-section">
-        <OfflineSessionsList onchange={onStorageChange} />
+        <OfflineSessionsList localOnly={visit.localOnly} onchange={onStorageChange} />
       </div>
     </div>
   </div>

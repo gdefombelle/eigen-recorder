@@ -1,6 +1,9 @@
 <script lang="ts">
   import SessionCreateLocal from '$lib/components/SessionCreateLocal.svelte';
   import { goto } from '$app/navigation';
+  import { getVisitContext } from '$lib/visits';
+
+  const visit = getVisitContext();
 </script>
 
 <svelte:head><title>New Session — Eigen Pocket</title></svelte:head>
@@ -8,7 +11,9 @@
 <main>
   <div class="page">
     <div class="content">
-      <SessionCreateLocal oncancel={() => goto('/recorder')} />
+      {#key visit.draft}
+        <SessionCreateLocal visit={visit.draft ?? undefined} oncancel={() => goto('/recorder')} />
+      {/key}
     </div>
   </div>
 </main>

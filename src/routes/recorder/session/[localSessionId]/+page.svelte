@@ -10,4 +10,6 @@
 </svelte:head>
 
 <!-- Full-screen — no padding wrapper, RecorderMiniK7 owns the layout -->
-<RecorderMiniK7 {localSessionId} />
+{#key localSessionId}
+  <RecorderMiniK7 {localSessionId} />
+{/key}

@@ -1,4 +1,5 @@
-import type { RecorderState } from './recorder/types';
+import { createContext } from 'svelte';
+import type { LocalKnowledgeSession, RecorderState } from './recorder/types';
 
 export interface VisitReference {
   id: string;
@@ -50,4 +51,20 @@ export function parseVisitLink(url: string): VisitRequest | null {
 export function visitBlocked(state: RecorderState): boolean {
   return state === 'creating_local_session' || state === 'recording_offline'
     || state === 'paused' || state === 'stopping';
+}
+
+// No customer data in navigation history or persistent storage before a gesture.
+export const [getVisitContext, setVisitContext] = createContext<{
+  draft: VisitDraft | null;
+  localOnly: boolean;
+}>();
+
+export function visitDestination(
+  request: VisitRequest,
+  newestFirst: Pick<LocalKnowledgeSession, 'local_session_id' | 'metadata'>[],
+) {
+  const match = newestFirst.find(session => session.metadata?.external_visit?.id === request.id);
+  if (match) return { path: '/recorder/session/' + match.local_session_id, draft: null, localOnly: false };
+  if (request.action === 'open') return { path: '/recorder/offline', draft: null, localOnly: true };
+  return { path: '/recorder/new', draft: request, localOnly: false };
 }

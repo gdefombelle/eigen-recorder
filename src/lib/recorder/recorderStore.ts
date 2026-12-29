@@ -773,6 +773,15 @@ export const recorderStore = {
       // and overridable via setVoiceProcessing() before the first REC.
       const defaultVoiceProcessing = isNative() && params.session_type === 'voice_note';
 
+      // Keep only the reference, both for start-now and for a later offline flush.
+      const visitMetadata = params.visit ? {
+        external_visit: {
+          source: 'pytune' as const,
+          id: params.visit.id,
+          ...(params.visit.piano !== undefined ? { piano: params.visit.piano } : {}),
+        },
+      } : {};
+
       const draft: LocalKnowledgeSession = {
         local_session_id:     generateLocalId(),
         remote_session_id:    null,
@@ -794,6 +803,7 @@ export const recorderStore = {
         duration_ms:          0,
         status:               'draft',
         metadata: {
+          ...visitMetadata,
           recorded_offline: !shouldSync,
           device_name:      navigator?.platform ?? 'unknown',
           browser:          getBrowserName(),
@@ -813,6 +823,7 @@ export const recorderStore = {
           ?? (knowledgeSessionId ? 'existing_session_form'
               : draft.session_type === 'voice_note' ? 'record_now' : 'new_session_form');
         const metadataJson = {
+          ...visitMetadata,
           recorder_surface: surface,
           // Capture profile (two-level schema per §3.C of the start-contract)
           // capture_profile: top-level audio source for the session

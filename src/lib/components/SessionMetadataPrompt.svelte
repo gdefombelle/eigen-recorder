@@ -1,31 +1,32 @@
-<script module lang="ts">
-  // Persists across component remounts — one geolocation request per session
-  const _geoCache: { done: boolean; address: string; error: string; lat: number | null; lng: number | null } =
-    { done: false, address: '', error: '', lat: null, lng: null };
-</script>
-
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
+  import { captureDefaults } from '$lib/recorder/captureDefaults';
+  import type { VisitDraft } from '$lib/visits';
   import type { CreateSessionParams, RecordableKnowledgeSession, CaptureProfile, AudioSource } from '$lib/recorder/types';
   import { SESSION_TYPE_LABELS, CAPTURE_PROFILES } from '$lib/recorder/types';
   import { apiGetRecordableSessions, apiGetThreads, type RecordableThread } from '$lib/auth/api';
-  import { getCurrentPosition, formatCoords } from '$lib/recorder/geolocation';
+  import { formatCoords } from '$lib/recorder/geolocation';
   import { langStore, t } from '$lib/i18n/index';
   import { authStore, isAuthenticated } from '$lib/auth/auth';
   import ThreadChips from './ThreadChips.svelte';
-  import { addThread, makeMain, recallThreads, rememberThreads, removeThread } from '$lib/recorder/threadChoice';
+  import { addThread, makeMain, removeThread } from '$lib/recorder/threadChoice';
 
-  let { loading = false, onsubmit, oncancel }: {
+  let { visit, loading = false, onsubmit, oncancel }: {
+    visit?: VisitDraft;
     loading?: boolean;
     onsubmit?: (params: CreateSessionParams) => void;
     oncancel?: () => void;
   } = $props();
 
+  // The page keys the form by draft, even when a second link targets this same route.
+  const defaults = untrack(() => captureDefaults(visit));
+  const _geoCache = defaults.geoCache;
+
   // ── Form fields ──────────────────────────────────────────────
-  let title:           string = $state('');
+  let title:           string = $state(defaults.title);
   let subject:         string = $state('');
   let agenda:          string = $state('');
-  let participantsRaw: string = $state('');
+  let participantsRaw: string = $state(defaults.participants);
   let location_label:  string = $state('');
   let threads: RecordableThread[] = $state([]);
   let threadsLoading = $state(false);
@@ -36,7 +37,7 @@
 
   // ── Capture profile (replaces session_type dropdown) ─────────
   // When a planned session is selected, profile is null — the session carries its own type.
-  let selectedProfile: CaptureProfile | null = $state(CAPTURE_PROFILES[0]); // default: Notes
+  let selectedProfile: CaptureProfile | null = $state(defaults.profile);
 
   // ── Audio source (for profiles that may have online audio) ───
   // 'microphone_only' is the default and the only mode Recorder captures natively.
@@ -188,7 +189,7 @@
       if (geoLoading) { geoLoading = false; /* silent — user sees 🗺 button */ }
     }, 8000);
 
-    getCurrentPosition().then((res) => {
+    defaults.position().then((res) => {
       clearTimeout(timeout);
       if (!res.position) {
         geoError   = res.error ?? 'Location unavailable';
@@ -310,16 +311,16 @@
     selectedProjectId      = null;
     selectedWorkspaceId    = null;
     selectedTargetCorpusId = null;
-    selectedThreadIds       = recallThreads(availableThreads);
+    selectedThreadIds       = defaults.threads(availableThreads);
     pristineTitle        = '';
     pristineSubject      = '';
     pristineAgenda       = '';
     pristineParticipants = '';
-    title             = '';
+    title             = defaults.title;
     subject           = '';
     agenda            = '';
-    participantsRaw   = '';
-    selectedProfile   = CAPTURE_PROFILES[0]; // restore Notes default
+    participantsRaw   = defaults.participants;
+    selectedProfile   = defaults.profile;
     audioSource       = 'microphone_only';
     remoteParticipants = null;
     continueWithoutCompanion = false;
@@ -348,11 +349,11 @@
       .then((items) => {
         threads = items;
         // The Dictaphone files the next note where the last one went, until the user changes it.
-        if (!selectedSessionId && !selectedThreadIds.length) selectedThreadIds = recallThreads(availableThreads);
+        if (!selectedSessionId && !selectedThreadIds.length) selectedThreadIds = defaults.threads(availableThreads);
       })
       .catch(() => { threads = []; })
       .finally(() => { threadsLoading = false; });
-    loadRecordableSessions();
+    if (!visit) loadRecordableSessions();
   });
 
   function startSTT(field: FieldName) {
@@ -389,7 +390,7 @@
     _geoCache.done  = false; // reset cache to allow retry
     geoLoading      = true;
     geoError        = '';
-    const res = await getCurrentPosition();
+    const res = await defaults.position();
     if (res.position) {
       const coords = formatCoords(res.position);
       geoAddress = coords;
@@ -421,7 +422,8 @@
   // Uses all form state already filled in (title, subject, project, etc.) so
   // nothing the user typed is silently discarded.
   function quickRecord() {
-    rememberThreads(selectedThreadIds);
+    if (visit) return submit();
+    defaults.remember(selectedThreadIds);
     const now  = new Date();
     const time = now.toLocaleTimeString($langStore === 'fr' ? 'fr-FR' : 'en-US', { hour: '2-digit', minute: '2-digit' });
     onsubmit?.({
@@ -455,7 +457,7 @@
   // ── Submit ───────────────────────────────────────────────────
   async function submit() {
     if (!title.trim() && !selectedSessionId) return;
-    rememberThreads(selectedThreadIds);
+    defaults.remember(selectedThreadIds);
 
     // For planned sessions, session_type comes from the backend session.
     // For new captures, it comes from the selected profile.
@@ -480,6 +482,7 @@
 
     onsubmit?.({
       title:                title.trim() || ($langStore === 'fr' ? 'Session sans titre' : 'Untitled session'),
+      ...(visit ? { visit } : {}),
       session_type:         sessionType,
       capture_profile_id:   profile?.id ?? undefined,
       interaction_subtype:  plannedSess
@@ -515,7 +518,37 @@
   }
 </script>
 
+{#snippet titleField()}
+    <!-- ── Title ── -->
+    <div class="form-field">
+      <label for="title">{t().recorder.titleLabel} <span class="required">*</span></label>
+      <div class="input-wrap">
+        <input
+          id="title"
+          class="input"
+          class:stt-active={sttActive === 'title'}
+          type="text"
+          bind:value={title}
+          placeholder={visit ? t().recorder.visitTitle : "e.g. Q3 kickoff with Acme"}
+          autocomplete="off"
+          required
+        />
+        {#if sttSupported}
+          <button type="button" class="mic-btn" class:active={sttActive === 'title'}
+            onclick={() => startSTT('title')} title={t().recorder.dictate}>
+            {sttActive === 'title' ? '🔴' : '🎙'}
+          </button>
+        {/if}
+      </div>
+      {#if visit}
+        <p class="visit-consent">{t().recorder.visitConsent}</p>
+      {/if}
+    </div>
+{/snippet}
+
 <form class="metadata-form animate-slide-up" onsubmit={(e) => { e.preventDefault(); void submit(); }}>
+
+  {#if visit}{@render titleField()}{/if}
 
   <!-- ── A. Dictaphone / Quick Record ── -->
   <div class="qr-section">
@@ -530,9 +563,9 @@
         onmakemain={(id) => (selectedThreadIds = makeMain(selectedThreadIds, id))}
       />
     {/if}
-    <button type="button" class="quick-rec-btn" onclick={quickRecord} disabled={loading}>
+    <button type="button" class="quick-rec-btn" onclick={quickRecord} disabled={loading || (!!visit && !title.trim())}>
       <div class="qr-badge-row">
-        <span class="qr-mode-badge">DICTAPHONE MODE</span>
+        <span class="qr-mode-badge">{visit ? t().recorder.visitTitle : 'DICTAPHONE MODE'}</span>
       </div>
       <div class="qr-main-row">
         <span class="qr-icon-wrap" aria-hidden="true">
@@ -544,10 +577,12 @@
           </svg>
         </span>
         <div class="quick-rec-text">
-          <span class="quick-rec-title">{$langStore === 'fr' ? 'Enregistrer maintenant' : 'Record now'}</span>
+          <span class="quick-rec-title">{t().recorder.recordNow}</span>
           <span class="quick-rec-sub">
             {#if loading}
-              {$langStore === 'fr' ? 'Création en cours…' : 'Starting…'}
+              {t().recorder.starting}
+            {:else if visit}
+              {$langStore === 'fr' ? selectedProfile?.labelFr : selectedProfile?.label}
             {:else}
               {$langStore === 'fr' ? 'Sans remplir — note rapide, idée, interview impro' : 'No form — quick note, idea, unplanned interview'}
             {/if}
@@ -562,11 +597,13 @@
         {/if}
       </div>
     </button>
-    <p class="qr-legend">
+    {#if !visit}
+      <p class="qr-legend">
       {$langStore === 'fr'
         ? "Un tap. L'enregistrement démarre sur l'écran suivant — la localisation et l'heure sont capturées automatiquement."
         : "One tap. It's already listening on the next screen — location and time are captured for you."}
-    </p>
+      </p>
+    {/if}
   </div>
 
   <!-- ── B. Separator ── -->
@@ -588,7 +625,7 @@
     </div>
 
     <!-- ── Planned meetings picker ── -->
-    {#if $authStore !== null}
+    {#if !visit && $authStore !== null}
       <div class="planned-section">
         <button
           type="button"
@@ -723,7 +760,7 @@
     <!-- ── Capture profile grid (hidden when a planned session is selected) ── -->
     {#if selectedSessionId === null}
       <div class="form-field">
-        <label>Session Type</label>
+        <label>{t().recorder.sessionType}</label>
         <div class="profile-grid">
           {#each CAPTURE_PROFILES as p (p.id)}
             <button
@@ -768,19 +805,19 @@
       <!-- ── Remote participants question ── -->
       {#if showRemoteParticipantsQ}
         <div class="form-field">
-          <label>Will any participants join remotely?</label>
+          <label>{t().recorder.remoteQuestion}</label>
           <div class="audio-source-btns">
             <button type="button" class="source-btn" class:selected={remoteParticipants === false}
               onclick={() => { remoteParticipants = false; continueWithoutCompanion = false; }}>
-              No
+              {t().recorder.remoteNo}
             </button>
             <button type="button" class="source-btn" class:selected={remoteParticipants === true}
               onclick={() => { remoteParticipants = true; continueWithoutCompanion = false; }}>
-              Yes
+              {t().recorder.remoteYes}
             </button>
             <button type="button" class="source-btn" class:selected={remoteParticipants === null}
               onclick={() => { remoteParticipants = null; continueWithoutCompanion = false; }}>
-              Not sure
+              {t().recorder.remoteUnsure}
             </button>
           </div>
 
@@ -851,39 +888,18 @@
     {:else}
       <!-- Planned session — show its type as a read-only badge, no profile picker -->
       <div class="form-field">
-        <label>Session Type</label>
+        <label>{t().recorder.sessionType}</label>
         <div class="planned-type-badge">
           {SESSION_TYPE_LABELS[recordableSessions.find(s => s.id === selectedSessionId)?.session_type ?? ''] ?? 'Session'}
         </div>
       </div>
     {/if}
 
-    <!-- ── Title ── -->
-    <div class="form-field">
-      <label for="title">Title <span class="required">*</span></label>
-      <div class="input-wrap">
-        <input
-          id="title"
-          class="input"
-          class:stt-active={sttActive === 'title'}
-          type="text"
-          bind:value={title}
-          placeholder="e.g. Q3 kickoff with Acme"
-          autocomplete="off"
-          required
-        />
-        {#if sttSupported}
-          <button type="button" class="mic-btn" class:active={sttActive === 'title'}
-            onclick={() => startSTT('title')} title="Dictate">
-            {sttActive === 'title' ? '🔴' : '🎙'}
-          </button>
-        {/if}
-      </div>
-    </div>
+    {#if !visit}{@render titleField()}{/if}
 
     <!-- ── Subject ── -->
     <div class="form-field">
-      <label for="subject">Subject</label>
+      <label for="subject">{t().recorder.subjectLabel}</label>
       <div class="input-wrap">
         <input
           id="subject"
@@ -891,12 +907,12 @@
           class:stt-active={sttActive === 'subject'}
           type="text"
           bind:value={subject}
-          placeholder="Main topic or objective"
+          placeholder={t().recorder.subjectHint}
           autocomplete="off"
         />
         {#if sttSupported}
           <button type="button" class="mic-btn" class:active={sttActive === 'subject'}
-            onclick={() => startSTT('subject')} title="Dictate">
+            onclick={() => startSTT('subject')} title={t().recorder.dictate}>
             {sttActive === 'subject' ? '🔴' : '🎙'}
           </button>
         {/if}
@@ -905,19 +921,19 @@
 
     <!-- ── Agenda ── -->
     <div class="form-field">
-      <label for="agenda">Agenda</label>
+      <label for="agenda">{t().recorder.agendaLabel}</label>
       <div class="input-wrap textarea-wrap">
         <textarea
           id="agenda"
           class="textarea"
           class:stt-active={sttActive === 'agenda'}
           bind:value={agenda}
-          placeholder="Key points to cover…"
+          placeholder={t().recorder.agendaHint}
           rows="3"
         ></textarea>
         {#if sttSupported}
           <button type="button" class="mic-btn mic-textarea" class:active={sttActive === 'agenda'}
-            onclick={() => startSTT('agenda')} title="Dictate">
+            onclick={() => startSTT('agenda')} title={t().recorder.dictate}>
             {sttActive === 'agenda' ? '🔴' : '🎙'}
           </button>
         {/if}
@@ -933,12 +949,12 @@
           class="textarea"
           class:stt-active={sttActive === 'participants'}
           bind:value={participantsRaw}
-          placeholder="One name per line"
+          placeholder={t().recorder.namesHint}
           rows="3"
         ></textarea>
         {#if sttSupported}
           <button type="button" class="mic-btn mic-textarea" class:active={sttActive === 'participants'}
-            onclick={() => startSTT('participants')} title="Dictate">
+            onclick={() => startSTT('participants')} title={t().recorder.dictate}>
             {sttActive === 'participants' ? '🔴' : '🎙'}
           </button>
         {/if}
@@ -948,17 +964,17 @@
     <!-- ── Actions ── -->
     <div class="form-actions">
       <button type="button" class="btn btn-ghost" onclick={() => oncancel?.()} disabled={loading}>
-        Cancel
+        {t().common.cancel}
       </button>
       <button type="submit" class="btn btn-primary btn-lg" disabled={!title.trim() || loading}>
         {#if loading}
-          <span class="spinner-sm"></span> Starting…
+          <span class="spinner-sm"></span> {t().recorder.starting}
         {:else if selectedSessionStatus === 'paused'}
           ▶ Resume Session
         {:else if selectedSessionStatus === 'recording'}
           ▶ Rejoin Session
         {:else}
-          ▶ Start recording
+          ▶ {t().recorder.startRecording}
         {/if}
       </button>
     </div>
@@ -968,6 +984,8 @@
 </form>
 
 <style>
+  .visit-consent { color: var(--ev-text-dim); font-size: 0.88rem; line-height: 1.4; margin: 0; }
+
   .metadata-form { display: flex; flex-direction: column; gap: var(--sp-4); }
   .required { color: var(--ev-danger); }
 

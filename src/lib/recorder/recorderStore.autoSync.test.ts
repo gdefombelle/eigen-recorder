@@ -19,7 +19,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
-import type { LocalKnowledgeSession, AudioChunkMetadata } from './types';
+import type { LocalKnowledgeSession, AudioChunkMetadata, CreateSessionParams } from './types';
 
 const mockGetAllSessions    = vi.fn();
 const mockGetSessionStats   = vi.fn();
@@ -136,6 +136,63 @@ beforeEach(() => {
   mockGetChunkBlob.mockResolvedValue(new Blob(['x']));
   mockStartNow.mockResolvedValue({ id: 'ks-new', room_id: 'room-new' });
   mockRegisterDevice.mockResolvedValue({ id: 'dev-new' });
+});
+
+describe('PyTune visit metadata', () => {
+  const params: CreateSessionParams = {
+    title: 'Visite', session_type: 'field_visit', subject: '', agenda: '',
+    participants: [], location_label: null, knowledge_session_id: null,
+  };
+  const id = '1c2fdf70-dca7-484a-a204-9ce72f230c12';
+
+  it('saves the reference in the first draft and sends only that reference online', async () => {
+    const store = await loadStore(true);
+    const visit = { id, piano: 123, title: 'Visite', participants: ['Alice'] };
+    await store.createSession({ ...params, visit });
+
+    const expected = { source: 'pytune', id, piano: 123 };
+    expect(mockSaveSession.mock.calls[0][0].metadata.external_visit).toStrictEqual(expected);
+    expect(mockStartNow.mock.calls[0][0].metadata_json.external_visit).toStrictEqual(expected);
+    expect(get(store).currentSession?.metadata.external_visit).toStrictEqual(expected);
+  });
+
+  it('saves an offline visit without a piano number when unknown', async () => {
+    const store = await loadStore(false);
+    await store.createSession({ ...params, visit: { id } });
+
+    expect(mockStartNow).not.toHaveBeenCalled();
+    const expected = { source: 'pytune', id };
+    expect(mockSaveSession.mock.calls[0][0].metadata.external_visit).toStrictEqual(expected);
+    expect(get(store).currentSession?.metadata.external_visit).toStrictEqual(expected);
+  });
+
+  it('sends the stored visit on reconnection', async () => {
+    const offline = await loadStore(false);
+    const localId = await offline.createSession({ ...params, visit: { id, piano: 123 } });
+    const saved: LocalKnowledgeSession = mockSaveSession.mock.calls.at(-1)![0];
+    const pending = { ...saved, status: 'stopped_local' };
+    mockGetAllSessions.mockResolvedValue([pending]);
+    mockGetSession.mockResolvedValue(pending);
+    mockGetSessionStats.mockResolvedValue({ chunkCount: 1, totalBytes: 1000 });
+    mockGetChunksMeta.mockResolvedValue([makeChunk(localId)]);
+
+    const online = await loadStore(true);
+    await online.autoSyncPending();
+
+    expect(mockStartNow).toHaveBeenCalledTimes(1);
+    const metadata = mockStartNow.mock.calls[0][0].metadata_json;
+    expect(metadata.sync_surface).toBe('offline_flush');
+    expect(metadata.external_visit).toStrictEqual({ source: 'pytune', id, piano: 123 });
+  });
+
+  it('keeps ordinary sessions free of visit metadata', async () => {
+    const store = await loadStore(true);
+    await store.createSession(params);
+
+    expect(mockSaveSession.mock.calls[0][0].metadata).not.toHaveProperty('external_visit');
+    expect(mockStartNow.mock.calls[0][0].metadata_json).not.toHaveProperty('external_visit');
+    expect(get(store).currentSession?.metadata).not.toHaveProperty('external_visit');
+  });
 });
 
 describe('autoSyncPending — gating', () => {

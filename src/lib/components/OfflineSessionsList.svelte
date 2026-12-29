@@ -15,9 +15,11 @@
   import PostSessionArtifactsPanel from './PostSessionArtifactsPanel.svelte';
 
   let {
+    localOnly = false,
     compact  = false,
     onchange = undefined,
   }: {
+    localOnly?: boolean;
     compact?:  boolean;
     /** Called after every load (initial + post-delete) with fresh storage stats. */
     onchange?: (stats: { sessionCount: number; totalBytes: number }) => void;
@@ -78,6 +80,7 @@
   // "Envoyée" (no audio re-sent). The list is shown first, then refreshed if anything changed.
   onMount(async () => {
     await load();
+    if (localOnly) return;
     try { if ((await recorderStore.reconcileWithServer()) > 0) await load(); } catch { /* optional */ }
   });
 
