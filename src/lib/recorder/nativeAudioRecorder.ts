@@ -86,6 +86,9 @@ export class NativeAudioRecorder {
       return;
     }
 
+    // Use the end of the actual capture, not the last UI polling tick.
+    this._elapsed = result.chunks.at(-1)?.endMs ?? result.durationMs;
+
     // Build Blob from base64 data returned by Swift plugin.
     // fetch('file://') is blocked in WKWebView — base64 in the response avoids this.
     for (const chunk of result.chunks) {

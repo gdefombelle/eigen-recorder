@@ -158,6 +158,7 @@ export type RecorderState =
   | 'error';
 
 export interface SessionMetadata {
+  audio_write_failed?: boolean;
   external_visit?:   VisitReference & { source: 'pytune' };
   recorded_offline:  boolean;
   device_name:       string;

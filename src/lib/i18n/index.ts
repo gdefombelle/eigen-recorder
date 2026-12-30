@@ -91,6 +91,7 @@ const translations = {
       audioEngineWebHelp:      'MediaRecorder · même moteur que la version web et PWA.',
     },
     recorder: {
+      audioWriteFailed:  "Une partie de l’audio n’a pas pu être enregistrée sur ce téléphone.",
       visitTitle:        'Visite',
       sessionBack:       "Retour",
       sessionType:       "Type de session",
@@ -334,6 +335,7 @@ const translations = {
       audioEngineWebHelp:      'MediaRecorder · same engine as the web and PWA versions.',
     },
     recorder: {
+      audioWriteFailed:  "Part of the audio could not be saved on this phone.",
       visitTitle:        'Visit',
       sessionBack:       "Back",
       sessionType:       "Session Type",

@@ -536,7 +536,9 @@
       <!-- Post-recording actions (in scroll zone) -->
       {#if isStopped && store.state !== 'mock_synced' && store.state !== 'synced'}
         <div class="post-actions animate-fade-in">
-          {#if stopPending}
+          {#if session?.metadata.audio_write_failed}
+            <div class="stop-warning" role="alert">{trRec.audioWriteFailed}</div>
+          {:else if stopPending}
             <div class="stop-warning" role="status">
               <span aria-hidden="true">⚠</span>
               <div>
@@ -554,7 +556,9 @@
           {/if}
 
           <!-- Show sync button only if NOT streamed during recording -->
-          {#if syncMode === 'local' || !session?.knowledge_session_id}
+          {#if session?.metadata.audio_write_failed}
+            <!-- Partial local capture: keep sharing available, never claim a complete sync. -->
+          {:else if syncMode === 'local' || !session?.knowledge_session_id}
             {#if authed}
               <button class="btn btn-ghost btn-full" onclick={handleMockUpload} disabled={isUploading}>
                 {isUploading ? '⏳ Syncing…' : '◈ Sync to EigenVertex'}

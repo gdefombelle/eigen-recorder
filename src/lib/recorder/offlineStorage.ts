@@ -195,9 +195,11 @@ export const offlineStorage = {
   async saveChunk(meta: AudioChunkMetadata, blob: Blob): Promise<void> {
     await withDb(async (db) => {
       const tx = db.transaction(['chunks_meta', 'chunks_data'], 'readwrite');
-      await tx.objectStore('chunks_meta').put(meta);
-      await tx.objectStore('chunks_data').put({ local_chunk_id: meta.local_chunk_id, blob });
-      await tx.done;
+      await Promise.all([
+        tx.objectStore('chunks_meta').put(meta),
+        tx.objectStore('chunks_data').put({ local_chunk_id: meta.local_chunk_id, blob }),
+        tx.done,
+      ]);
     });
   },
 

@@ -49,6 +49,7 @@ vi.mock('$lib/auth/auth', () => ({
   getUser: vi.fn(), isAuthenticated: vi.fn().mockReturnValue(true), authStore: { subscribe: vi.fn() },
 }));
 
+vi.mock('$lib/platform', () => ({ isNative: () => true }));
 vi.mock('./nativeAudioRecorder', () => {
   class MockNativeAudioRecorder {
     onChunk?: unknown; onError?: unknown; onInterrupted?: unknown;
@@ -103,6 +104,7 @@ async function recordUntilStop(s: Store) {
   await s.store.loadSession('local-1');
   s.store.setSyncMode('local');
   await s.store.startRecording();
+  expect(get(s.store).state).toBe('recording_offline');
   s.store.setSyncMode('stream');
 }
 

@@ -172,22 +172,47 @@ function stopTimer() {
 // ── Local-mode chunk handler ─────────────────────────────────
 // Called by AudioRecorder / NativeAudioRecorder. Not used in PCM stream mode.
 
-async function handleChunk(
-  blob: Blob,
-  chunkIndex: number,
-  startMs: number,
-  endMs: number
-) {
-  const { currentSession, chunkDurationMs } = get(recorderStore);
-  if (!currentSession) return;
+// Each recorder owns its callbacks, including callbacks that outlive the displayed session.
+function bindChunkWrites(engine: AudioRecorder | NativeAudioRecorder, id: string, chunkDurationMs: number) {
+  const pending = new Set<Promise<void>>();
+  let failed = false;
+  engine.onChunk = (blob, index, start, end) => {
+    const write = handleChunk(id, engine.mimeType || blob.type, blob, index, start, end)
+      .catch(() => { failed = true; });
+    pending.add(write);
+    void write.then(() => pending.delete(write));
+  };
+  engine.onError = (err) => {
+    if (get(recorderStore).state === 'stopping') failed = true;
+    else if (recorder === engine) setError(err.message);
+  };
+  return async (session: LocalKnowledgeSession) => {
+    while (pending.size) await Promise.all(pending);
+    const latest = await offlineStorage.getSession(id) ?? session;
+    return {
+      ...latest,
+      metadata: {
+        ...latest.metadata,
+        chunk_duration_ms: chunkDurationMs,
+        mime_type: engine.mimeType ?? latest.metadata.mime_type,
+        ...(failed ? { audio_write_failed: true } : {}),
+      },
+    };
+  };
+}
 
+let finishWrites: ReturnType<typeof bindChunkWrites> | null = null;
+
+async function handleChunk(
+  id: string, mimeType: string, blob: Blob, chunkIndex: number, startMs: number, endMs: number,
+) {
   const meta: AudioChunkMetadata = {
     local_chunk_id:   generateLocalId(),
-    local_session_id: currentSession.local_session_id,
+    local_session_id: id,
     chunk_index:      chunkIndex,
     start_ms:         startMs,
     end_ms:           endMs,
-    mime_type:        recorder?.mimeType ?? '',
+    mime_type:        mimeType,
     size_bytes:       blob.size,
     saved_at:         new Date().toISOString(),
     uploaded_at:      null,
@@ -197,22 +222,15 @@ async function handleChunk(
   // Persist first — never lose audio
   await offlineStorage.saveChunk(meta, blob);
 
-  const updatedSession: LocalKnowledgeSession = {
-    ...currentSession,
-    metadata: {
-      ...currentSession.metadata,
-      chunk_duration_ms: chunkDurationMs,
-      mime_type: meta.mime_type,
-    },
-  };
-  await offlineStorage.saveSession(updatedSession);
-
+  // A chunk never writes back the session snapshot from before the await.
+  const current = get(recorderStore);
+  if (current.currentSession?.local_session_id !== id) return;
   update((s) => ({
     ...s,
-    chunks:         [...s.chunks, meta],
+    chunks: [...s.chunks, meta],
     totalSizeBytes: s.totalSizeBytes + blob.size,
-    currentSession: updatedSession,
   }));
+  if (current.state !== 'recording_offline' && current.state !== 'stopping') return;
 
   // Streaming upload (local mode + stream syncMode)
   const { syncMode, isOnline, currentSession: sess } = get(recorderStore);
@@ -246,6 +264,7 @@ async function handleChunk(
       .then(async () => {
         const uploadedAt = new Date().toISOString();
         await offlineStorage.updateChunkStatus(meta.local_chunk_id, 'uploaded', uploadedAt);
+        if (get(recorderStore).currentSession?.local_session_id !== id) return;
         update((s) => ({
           ...s,
           framesStreamed: s.framesStreamed + 1,
@@ -333,7 +352,7 @@ const SYNCABLE_STATUSES = new Set(['recording_offline', 'stopped_local', 'paused
 
 export function isSessionSyncable(session: LocalKnowledgeSession, chunkCount: number): boolean {
   const halfFlushed = !!(session.knowledge_session_id && session.device_id && session.metadata?.recorded_offline);
-  return SYNCABLE_STATUSES.has(session.status)
+  return !session.metadata?.audio_write_failed && SYNCABLE_STATUSES.has(session.status)
     && (!session.knowledge_session_id || halfFlushed)
     && chunkCount > 0;
 }
@@ -468,7 +487,7 @@ async function _applySynced(
   serverEndedAt?: string | null,
 ): Promise<boolean> {
   const stored = await offlineStorage.getSession(localSessionId);
-  if (!stored || stored.status === 'synced') return false;
+  if (!stored || stored.status === 'synced' || stored.metadata.audio_write_failed) return false;
   if (onlyFrom && stored.status !== onlyFrom) return false;
   const { backend_stop_issue: _i, ...rest } = stored.metadata;
   const synced: LocalKnowledgeSession = {
@@ -603,7 +622,7 @@ async function _finalizeStop(
   finalMs: number
 ): Promise<void> {
   const { syncMode, isOnline } = get(recorderStore);
-  const ksId = session.knowledge_session_id;
+  const ksId = session.metadata.audio_write_failed ? null : session.knowledge_session_id;
 
   // Local mode: flush any pending chunk uploads before POST /stop
   if (ksId && isOnline && syncMode !== 'local') {
@@ -650,6 +669,7 @@ async function _finalizeStop(
   if (stopOutcome?.type === 'deadline') stopOutcome.late();   // only now: a late success must not be overwritten by the save above
   if (stopIssue) _scheduleStopRetry();
 
+  if (get(recorderStore).currentSession?.local_session_id !== session.local_session_id) return;
   // Reflect the real outcome in the UI state: 'synced' when the backend
   // confirmed stop via POST /stop, 'stopped_local' when it failed or was
   // skipped. This drives the "✓ Synced" badge in UploadQueueStatus and
@@ -1160,8 +1180,7 @@ export const recorderStore = {
     const useNativeEngine = isNative() && getAudioEngine() === 'native';
     if (useNativeEngine) {
       const native = new NativeAudioRecorder();
-      native.onChunk = handleChunk;
-      native.onError = (err) => setError(err.message);
+      finishWrites = bindChunkWrites(native, currentSession.local_session_id, chunkDurationMs);
       native.onInterrupted = () => {
         if (get(recorderStore).state !== 'recording_offline') return;
         stopTimer();
@@ -1188,8 +1207,7 @@ export const recorderStore = {
       }
     } else {
       const web = new AudioRecorder();
-      web.onChunk = handleChunk;
-      web.onError = (err) => setError(err.message);
+      finishWrites = bindChunkWrites(web, currentSession.local_session_id, chunkDurationMs);
       recorder = web;
       try {
         await web.start(chunkDurationMs);
@@ -1287,7 +1305,7 @@ export const recorderStore = {
 
   async stopRecording(): Promise<void> {
     const { currentSession } = get(recorderStore);
-    if (!currentSession) return;
+    if (!currentSession || (!pcmCapture && !recorder) || get(recorderStore).state === 'stopping') return;
 
     transition('stopping', { savingStep: null });
     stopTimer();
@@ -1394,33 +1412,25 @@ export const recorderStore = {
       return;
     }
 
-    // ── NATIVE PATH ────────────────────────────────────────────────────────
-    if (recorder instanceof NativeAudioRecorder) {
-      const finalMs = recorder.getElapsedMs();
-      await recorder.stop();
-      recorder = null;
-      await _finalizeStop(currentSession, finalMs);
-      return;
+    const engine = recorder;
+    const finish = finishWrites;
+    if (!engine || !finish) return;
+    if (engine instanceof NativeAudioRecorder) {
+      await engine.stop();
+    } else {
+      await new Promise<void>((resolve) => {
+        engine.onStop = resolve;
+        engine.stop();
+      });
     }
-
-    // ── WEB (MediaRecorder) PATH ───────────────────────────────────────────
-    await new Promise<void>((resolve) => {
-      if (recorder) {
-        const prev = recorder.onStop;
-        recorder.onStop = () => { prev?.(); resolve(); };
-        (recorder as AudioRecorder).stop();
-      } else {
-        resolve();
-      }
-    });
-
-    const { elapsedMs: elapsed } = get(recorderStore);
-    const finalMs = recorder?.getElapsedMs() ?? elapsed;
-    recorder = null;
-    await _finalizeStop(currentSession, finalMs);
+    const finalMs = engine.getElapsedMs();
+    const latest = await finish(currentSession);
+    if (recorder === engine) {
+      recorder = null;
+      finishWrites = null;
+    }
+    await _finalizeStop(latest, finalMs);
   },
-
-  // ── Real backend upload (local/offline post-recording) ────
 
   async mockUpload(sessionId?: string): Promise<void> {
     const { currentSession } = get(recorderStore);
@@ -1633,6 +1643,7 @@ export const recorderStore = {
     if (localBackupMR && localBackupMR.state !== 'inactive') localBackupMR.stop();
     localBackupMR    = null;
     localBackupBlobs = [];
+    finishWrites = null;
     recorder?.release();
     recorder = null;
     set(INITIAL);
