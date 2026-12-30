@@ -242,10 +242,7 @@
   let S = $derived(isFr ? STR.fr : STR.en);
 
   // ── Sync to EigenVertex ───────────────────────────────────────
-  // Eligible: audio recorded locally, never sent, no backend session yet
-  // (same rule as the "Sync to EigenVertex" button on the recorder screen).
-  // Shared with recorderStore.ts's autoSyncPending() — see isSessionSyncable's
-  // own doc comment for why this must not be a second, separately-maintained copy.
+  // The recorder and the archive offer the same manual action, including a live backup.
   function isSyncable(s: LocalKnowledgeSession): boolean {
     const stats = statsBySession[s.local_session_id];
     return isSessionSyncable(s, stats?.chunkCount ?? 0, stats?.missingCount ?? 0);
@@ -397,7 +394,7 @@
     <div class="list">
       {#each sessions as session (session.local_session_id)}
         {@const stats = statsBySession[session.local_session_id] ?? { chunkCount: 0, totalBytes: 0, missingCount: 0 }}
-        {@const badge = statusBadge(session.status)}
+        {@const badge = statusBadge(session.metadata.replacement_required ? 'stopped_local' : session.status)}
         {@const isSelected = selected.has(session.local_session_id)}
 
         <div
@@ -432,9 +429,6 @@
             <span class="type-label">{SESSION_TYPE_LABELS[session.session_type] ?? session.session_type}</span>
             <div class="badges">
               <span class="badge {badge.cls}">{badge.label}</span>
-              {#if session.status === 'mock_synced'}
-                <span class="badge badge-green">↑ Envoyé</span>
-              {/if}
             </div>
           </div>
 
@@ -551,7 +545,7 @@
                         <svg width="13" height="13" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <path d="M7.5 11.5V3M4 6.5l3.5-3.5L11 6.5M2.5 12.5h10"/>
                         </svg>
-                        {authed ? S.sync : S.syncSignIn}
+                        {!authed ? S.syncSignIn : session.metadata.replacement_required ? trRec.sendAudio : S.sync}
                         {#if authed && !online}<span class="menu-hint">{S.syncOffline}</span>{/if}
                       </button>
                     {/if}

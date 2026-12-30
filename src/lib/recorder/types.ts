@@ -161,8 +161,11 @@ export interface SessionMetadata {
   deferred_visit?: boolean;
   send_on_gesture?: boolean;
   creation_payload?: string;
+  stream_capture?: boolean;
+  server_partial?: boolean;
+  created_from_chunks?: boolean;
   replacement_required?: boolean;
-  replacement_reason?: 'cancelled' | 'partial' | 'closed' | 'forbidden' | 'not_found' | 'refused';
+  replacement_reason?: 'cancelled' | 'partial' | 'closed' | 'forbidden' | 'not_found' | 'refused' | 'stream_incomplete';
   replacement_payload?: string;
   replaced_session_id?: string;
   audio_missing?: boolean;
@@ -214,7 +217,7 @@ export type AudioChunkStatus =
   | 'uploading'       // upload in progress
   | 'uploaded'        // confirmed by backend
   | 'error'           // upload failed
-  | 'backup_only';    // stream-mode local backup — audio already sent via WebSocket, kept for Share Audio only; never auto-uploaded
+  | 'backup_only';    // local stream copy, upload only to an explicit replacement
 
 export interface AudioChunkMetadata {
   local_chunk_id: string;

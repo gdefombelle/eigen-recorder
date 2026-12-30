@@ -47,6 +47,9 @@ class MockWebSocket {
   // Test helpers
   open()               { this.readyState = MockWebSocket.OPEN; this.onopen?.(); }
   drop(code = 1006)    { this.readyState = MockWebSocket.CLOSED; this.onclose?.({ code }); }
+  resume(next: number) {
+    this.onmessage?.({ data: JSON.stringify({ type: 'ack', next_frame_index: next }) });
+  }
   serverAck(idx: number) {
     this.onmessage?.({ data: JSON.stringify({ type: 'frame_ack', last_frame_index: idx }) });
   }
@@ -158,6 +161,7 @@ describe('LiveStreamClient', () => {
     const ws2 = lastWs;
     expect(ws2).not.toBe(ws1);
     ws2.open();
+    ws2.resume(0);
 
     await vi.runAllTimersAsync();
     vi.useRealTimers();
@@ -180,6 +184,7 @@ describe('LiveStreamClient', () => {
   });
 
   it('drops oldest frames when buffer overflows', async () => {
+    vi.useFakeTimers();
     const { client, ws } = await openClient();
     ws.drop(1006); // disconnect
 
@@ -205,17 +210,18 @@ describe('LiveStreamClient', () => {
 
     // Buffer 2 frames during disconnect (no frames sent before, so no unacked)
     ws1.drop(1006);
+    client.sendFrame(makePcm(), { frameIndex: 0, startMs: 0, endMs: 320 });
     client.sendFrame(makePcm(), { frameIndex: 1, startMs: 320, endMs: 640 });
-    client.sendFrame(makePcm(), { frameIndex: 2, startMs: 640, endMs: 960 });
 
     // Reconnect
     vi.advanceTimersByTime(1_600);
     const ws2 = lastWs;
     ws2.open();
+    ws2.resume(0);
     await vi.runAllTimersAsync();
 
-    // Commit — drains first, no ACK wait (lastAckIndex = -1)
-    await client.commitAndClose();
+    ws2.serverAck(1);
+    expect(await client.commitAndClose()).toBe(true);
     vi.useRealTimers();
 
     const msgs = ws2.sentJson();
@@ -245,6 +251,7 @@ describe('LiveStreamClient', () => {
     vi.advanceTimersByTime(1_600);
     const ws2 = lastWs;
     ws2.open();
+    ws2.resume(0);
     await vi.runAllTimersAsync();
 
     await done;
@@ -257,33 +264,23 @@ describe('LiveStreamClient', () => {
   it('commitAndClose handles permanent failure without throwing', async () => {
     vi.useFakeTimers();
     const { client, ws: ws1 } = await openClient();
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    // Exhaust all 3 reconnects
-    ws1.drop(1006);
-    for (let i = 0; i < 3; i++) {
-      vi.advanceTimersByTime(RECONNECT_BASE_MS * (i + 2)); // generous advance
-      lastWs.drop(1006);
-    }
-    vi.advanceTimersByTime(20_000); // exhaust all timers
-    await vi.runAllTimersAsync();
-    vi.useRealTimers();
-
-    await expect(client.commitAndClose()).resolves.toBeUndefined();
-    expect(warnSpy).toHaveBeenCalled();
-    warnSpy.mockRestore();
+    ws1.drop();
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(client.state).toBe('failed');
+    await expect(client.commitAndClose()).resolves.toBe(false);
   });
 
-  it('tracks server frame_ack and updates lastAckIndex', async () => {
+  it('ignores stale and impossible acknowledgments', async () => {
     const { client, ws } = await openClient();
-
-    expect(client.stats.lastAckIndex).toBe(-1);
-    ws.serverAck(41);
-    expect(client.stats.lastAckIndex).toBe(41);
+    for (let i = 0; i < 3; i++) send(client, i);
     ws.serverAck(99);
-    expect(client.stats.lastAckIndex).toBe(99);
-
-    client.close();
+    expect(client.stats.lastAckIndex).toBe(-1);
+    ws.serverAck(1);
+    ws.serverAck(0);
+    expect(client.stats.lastAckIndex).toBe(1);
+    expect(client.stats.framesUnacked).toBe(1);
+    ws.serverAck(2);
+    expect(await client.commitAndClose()).toBe(true);
   });
 
   it('calls onStats on each frame sent', async () => {
@@ -325,22 +322,21 @@ describe('LiveStreamClient back-pressure', () => {
     expect(client.stats.framesPending).toBe(1);
     expect(client.stats.framesSent).toBe(0);
 
-    // Unsaturate and drain (no frame_ack ever received → no ACK wait)
     ws.bufferedAmount = 0;
-    await client.commitAndClose();
+    const done = client.commitAndClose();
+    ws.serverAck(0);
+    expect(await done).toBe(true);
 
     expect(client.stats.framesPending).toBe(0);
     expect(client.stats.framesSent).toBe(1);
   });
 });
 
-// Export for vitest
-const RECONNECT_BASE_MS = 1_500; // mirrors the constant in liveStreamClient.ts
-
 // ── Unacked buffer recovery ────────────────────────────────────────────────────
 
 describe('LiveStreamClient unacked-buffer recovery', () => {
   it('moves sent-but-unACKd frames back to pending on WS drop', async () => {
+    vi.useFakeTimers();
     const { client, ws } = await openClient();
 
     // Send 3 frames (all in the unacked window)
@@ -373,6 +369,7 @@ describe('LiveStreamClient unacked-buffer recovery', () => {
     vi.advanceTimersByTime(1_600);
     const ws2 = lastWs;
     ws2.open();
+    ws2.resume(0);
     await vi.runAllTimersAsync();
     vi.useRealTimers();
 
@@ -446,6 +443,7 @@ describe('LiveStreamClient unacked-buffer recovery', () => {
     vi.advanceTimersByTime(1_600);
     const ws2 = lastWs;
     ws2.open();
+    ws2.resume(3);
     await vi.runAllTimersAsync();
     vi.useRealTimers();
 
@@ -533,7 +531,7 @@ describe('LiveStreamClient fatal error handling', () => {
     ws.drop(1006);
 
     // Should resolve without hanging
-    await expect(client.commitAndClose()).resolves.toBeUndefined();
+    await expect(client.commitAndClose()).resolves.toBe(false);
   });
 });
 
@@ -543,8 +541,7 @@ describe('LiveStreamClient wait-for-ack before commit', () => {
   it('waits for unacked frames to be ACKd before sending session_commit', async () => {
     const { client, ws } = await openClient();
 
-    // Frame 0 sent and immediately ACKd → establishes that server supports ACKs
-    // (sets lastAckIndex = 0, which triggers the ACK-wait logic in commitAndClose)
+    // An earlier ACK does not prove that the entire recording arrived.
     client.sendFrame(makePcm(), { frameIndex: 0, startMs: 0, endMs: 320 });
     ws.serverAck(0);
     expect(client.stats.lastAckIndex).toBe(0);
@@ -569,17 +566,143 @@ describe('LiveStreamClient wait-for-ack before commit', () => {
     expect(committed).toBe(true);
   });
 
-  it('skips ACK wait when server never sent any ACK (server does not support protocol)', async () => {
+  it.each([false, true])('times out when the last ACK is missing (earlier ACK received: %s)', async earlier => {
+    vi.useFakeTimers();
     const { client, ws } = await openClient();
-
-    // Send frame but no ACK ever received (lastAckIndex stays -1)
-    client.sendFrame(makePcm(), { frameIndex: 0, startMs: 0, endMs: 320 });
-    expect(client.stats.lastAckIndex).toBe(-1);
-    expect(client.stats.framesUnacked).toBe(1);
-
-    // commitAndClose should NOT wait for ACK — resolves quickly
-    await client.commitAndClose();
-
+    send(client, 0);
+    if (earlier) ws.serverAck(0);
+    send(client, 1);
+    const done = client.commitAndClose();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await done).toBe(false);
     expect(ws.sentJson().some(m => m.includes('session_commit'))).toBe(true);
+  });
+});
+
+function send(client: LiveStreamClient, index: number) {
+  client.sendFrame(makePcm(), { frameIndex: index, startMs: index * 320, endMs: (index + 1) * 320 });
+}
+
+function indices(ws: MockWebSocket) {
+  return ws.sentJson().map(m => JSON.parse(m)).filter(m => m.type === 'audio_frame_meta').map(m => m.frame_index);
+}
+
+describe('LiveStreamClient completion proof', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+
+  it('recovers after 20 seconds, preserves order through hello, and waits for a cumulative ACK', async () => {
+    const { client, ws } = await openClient();
+    send(client, 0);
+    ws.serverAck(0);
+    send(client, 1);
+    ws.drop();
+    for (let i = 0; i < 63; i++) {
+      send(client, i + 2);
+      await vi.advanceTimersByTimeAsync(320);
+      if (lastWs.readyState === MockWebSocket.CONNECTING && i < 55) lastWs.drop();
+    }
+    expect(client.state).toBe('reconnecting');
+    const resumed = lastWs;
+    resumed.open();
+    send(client, 65);
+    const done = client.commitAndClose();
+    expect(indices(resumed)).toEqual([]);
+    ws.serverAck(1); // arrived late, from the dead socket
+    expect(client.stats.lastAckIndex).toBe(0);
+    resumed.resume(1);
+    expect(indices(resumed)).toEqual(Array.from({ length: 65 }, (_, i) => i + 1));
+    expect(client.stats.framesUnacked).toBe(65);
+    resumed.serverAck(65);
+    expect(await done).toBe(true);
+  });
+
+  it.each([60, 600])('does not resume after an outage of %i seconds', async seconds => {
+    const { client, ws } = await openClient();
+    send(client, 0);
+    ws.serverAck(0);
+    ws.drop();
+    for (let i = 1; i <= 124; i++) {
+      send(client, i);
+      await vi.advanceTimersByTimeAsync(320);
+      if (lastWs.readyState === MockWebSocket.CONNECTING) lastWs.drop();
+    }
+    expect(client.state).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(320);
+    expect(client.state).toBe('failed');
+    const lastAttempt = lastWs;
+    await vi.advanceTimersByTimeAsync((seconds - 40) * 1000);
+    expect(lastWs).toBe(lastAttempt);
+    lastAttempt.open();
+    lastAttempt.resume(1);
+    expect(client.state).toBe('failed');
+    expect(await client.commitAndClose()).toBe(false);
+  });
+
+  it('does not extend the deadline for sockets that open but never acknowledge the hello', async () => {
+    const { client, ws } = await openClient();
+    send(client, 0);
+    ws.drop();
+    const done = client.commitAndClose();
+    for (let i = 0; i < 40; i++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      if (lastWs.readyState === MockWebSocket.CONNECTING) lastWs.open();
+    }
+    expect(await done).toBe(false);
+  });
+
+  it('does not confuse next_frame_index with a final frame_ack', async () => {
+    const { client, ws } = await openClient();
+    send(client, 0);
+    ws.drop();
+    await vi.advanceTimersByTimeAsync(1500);
+    lastWs.open();
+    lastWs.resume(1);
+    expect(indices(lastWs)).toEqual([]);
+    expect(await client.commitAndClose()).toBe(false);
+  });
+
+  it('drains congestion in capture order, then drains another batch', async () => {
+    const { client, ws } = await openClient();
+    for (const i of [0, 2]) {
+      ws.bufferedAmount = 600_000;
+      send(client, i);
+      ws.bufferedAmount = 0;
+      send(client, i + 1);
+      await vi.advanceTimersByTimeAsync(60);
+    }
+    expect(indices(ws)).toEqual([0, 1, 2, 3]);
+    ws.serverAck(3);
+    expect(await client.commitAndClose()).toBe(true);
+  });
+
+  it('bounds a saturated stop', async () => {
+    const { client, ws } = await openClient();
+    ws.bufferedAmount = 600_000;
+    send(client, 0);
+    const done = client.commitAndClose();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await done).toBe(false);
+    expect(client.stats.framesPending).toBe(1);
+  });
+
+  it.each([false, true])('never certifies a dropped frame, even after a later ACK (backpressure: %s)', async pending => {
+    const { client, ws } = await openClient();
+    if (pending) ws.bufferedAmount = 600_000;
+    for (let i = 0; i < 405; i++) send(client, i);
+    expect(client.droppedFrames).toBeGreaterThan(0);
+    ws.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(50);
+    ws.serverAck(404);
+    expect(await client.commitAndClose()).toBe(false);
+  });
+
+  it('does not certify an empty recording or a socket closed during commit', async () => {
+    const { client } = await openClient();
+    expect(await client.commitAndClose()).toBe(false);
+    const { client: second, ws } = await openClient();
+    send(second, 0);
+    ws.serverAck(0);
+    ws.send = () => ws.drop();
+    expect(await second.commitAndClose()).toBe(false);
   });
 });

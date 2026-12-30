@@ -3,11 +3,24 @@ import { importNativeChunks } from './nativeChunks';
 import { needsUpload, type AudioChunkMetadata, type LocalKnowledgeSession } from './types';
 import { offlineStorage } from './offlineStorage';
 
-// Metadata only. A WebSocket backup is not a timeline of the local recording.
 function repairedSession(session: LocalKnowledgeSession, chunks: AudioChunkMetadata[]): LocalKnowledgeSession | undefined {
-  if (!chunks.length || chunks.some(c => c.status === 'backup_only')) return;
   const duration = chunks.reduce((end, c) => Math.max(end, c.end_ms), 0);
   const interrupted = session.status === 'recording_offline' || session.status === 'paused';
+  const latest = chunks.reduce<string | null>((date, c) =>
+    !date || Date.parse(c.saved_at) > Date.parse(date) ? c.saved_at : date, null);
+  const live = session.metadata.stream_capture || chunks.some(c => c.status === 'backup_only');
+  if ((interrupted && live) || session.metadata.server_partial) {
+    return {
+      ...session, status: 'stopped_local', duration_ms: session.duration_ms || duration,
+      ended_at: session.ended_at ?? latest,
+      metadata: {
+        ...session.metadata, server_partial: true, replacement_required: true,
+        replacement_reason: 'stream_incomplete', backend_stop_pending: false,
+        ...(!chunks.length ? { audio_missing: true } : {}),
+      },
+    };
+  }
+  if (!chunks.length || live) return;
   if (!interrupted) {
     if (session.status !== 'synced' && session.status !== 'mock_synced') return;
     if (!chunks.some(needsUpload)) {
@@ -16,21 +29,20 @@ function repairedSession(session: LocalKnowledgeSession, chunks: AudioChunkMetad
     }
   }
 
-  const latest = chunks.reduce((a, b) => Date.parse(a.saved_at) >= Date.parse(b.saved_at) ? a : b);
   // An old snapshot cannot prove consent to resume an upload to an existing server id.
   const { backend_stop_pending, backend_stopped, backend_stop_issue, ...metadata } = session.metadata;
   return {
     ...session, metadata, status: 'stopped_local',
     duration_ms: interrupted || !session.duration_ms ? duration : session.duration_ms,
-    ended_at: session.ended_at ?? latest.saved_at,
+    ended_at: session.ended_at ?? latest,
   };
 }
 
 export async function repairSessions(isBusy: (id: string) => boolean): Promise<void> {
-  for (const { local_session_id: id, status } of await offlineStorage.getAllSessions()) {
+  for (const { local_session_id: id, status, metadata } of await offlineStorage.getAllSessions()) {
     if (isBusy(id) || !['recording_offline', 'paused', 'synced', 'mock_synced'].includes(status)) continue;
     let failed: number[] = [];
-    if ((status === 'recording_offline' || status === 'paused') && isIOS()) {
+    if ((status === 'recording_offline' || status === 'paused') && !metadata.stream_capture && isIOS()) {
       try {
         ({ failed } = await importNativeChunks(id, { isBusy: () => isBusy(id) }));
       } catch {

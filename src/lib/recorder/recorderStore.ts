@@ -22,10 +22,11 @@ import type {
   LiveStreamState,
   SyncMode,
 } from './types';
-import { AudioRecorder, getSupportedMimeType } from './audioRecorder';
+import { AudioRecorder } from './audioRecorder';
 import { NativeAudioRecorder } from './nativeAudioRecorder';
 import { PcmCapture } from './pcmCapture';
 import { LiveStreamClient } from './liveStreamClient';
+import { StreamBackup } from './streamBackup';
 import { offlineStorage } from './offlineStorage';
 import { repairSessions } from './sessionRepair';
 import { needsUpload } from './types';
@@ -47,7 +48,6 @@ import {
   uploadAudioChunk,
   buildDevicePayload,
   toParticipantPayload,
-  audioRecovery,
   getKnowledgeSessionServerState,
 } from './knowledgeSessionApi';
 import { getUser, isAuthenticated, authStore } from '$lib/auth/auth';
@@ -83,40 +83,11 @@ let recorder: AudioRecorder | NativeAudioRecorder | null = null;
 let pcmCapture: PcmCapture | null = null;
 let liveClient: LiveStreamClient | null = null;
 
-// Local backup MediaRecorder — runs on the same stream as PcmCapture.
-// Saves a local WebM copy to IndexedDB so Share Audio works in stream mode.
-let localBackupMR: MediaRecorder | null = null;
-let localBackupBlobs: Blob[] = [];
-let localBackupMimeType = '';
-
-// Fatal error code from the live stream WebSocket — set by onFatal, cleared
-// at startRecording(). If 'realtime_resume_unavailable', the stop path
-// uploads the full local backup via /audio-recovery to repair the session.
-let streamFatalCode: string | null = null;
+let streamBackup: StreamBackup | null = null;
 
 let timerInterval: ReturnType<typeof setInterval> | null = null;
 let _creating = false; // idempotence guard
 let _autoSyncing = false; // guards against overlapping autoSyncPending() sweeps
-
-// Starts (or restarts, after a PCM resume rebuilds the capture graph) the
-// local backup recorder on the given stream. Appends into the existing
-// localBackupBlobs array rather than resetting it, so a rebind after resume
-// doesn't drop whatever the previous MediaRecorder instance already flushed
-// — the final merged file just has a silent gap matching the pause, same as
-// the live stream's own timeline.
-function _startBackupRecorder(stream: MediaStream | null): void {
-  const backupMime = getSupportedMimeType();
-  if (!backupMime || !stream) return;
-  try {
-    const mr = new MediaRecorder(stream, { audioBitsPerSecond: 96_000, mimeType: backupMime });
-    localBackupMimeType = mr.mimeType || backupMime;
-    mr.ondataavailable  = (ev) => { if (ev.data?.size > 0) localBackupBlobs.push(ev.data); };
-    mr.start(10_000);
-    localBackupMR = mr;
-  } catch {
-    // Backup recorder failed — share will be unavailable but streaming continues
-  }
-}
 
 // ── Store ────────────────────────────────────────────────────
 
@@ -348,9 +319,11 @@ function showSession(session: LocalKnowledgeSession, chunks?: AudioChunkMetadata
 
 async function _applySynced(id: string, ended?: ServerEnd): Promise<boolean> {
   const stored = await offlineStorage.getSession(id);
-  if (!stored || stored.status !== 'stopped_local' || stored.metadata.audio_write_failed) return false;
+  if (!stored || stored.status !== 'stopped_local' || stored.metadata.audio_write_failed
+    || stored.metadata.server_partial || stored.metadata.replacement_required) return false;
   const chunks = await offlineStorage.getChunksMeta(id);
   if (chunks.some(needsUpload)) return false;
+  if (stored.metadata.created_from_chunks && !chunks.some(c => c.status === 'uploaded')) return false;
   const { backend_stop_issue: _issue, audio_missing: _missing, ...metadata } = stored.metadata;
   const synced: LocalKnowledgeSession = {
     ...stored, status: 'synced', ended_at: stored.ended_at ?? ended?.ended_at ?? null,
@@ -394,7 +367,7 @@ async function recordIssue(id: string, error: unknown, timeout = false) {
     at: new Date().toISOString(),
     attempts: ((s.metadata.backend_stop_issue as BackendStopIssue | undefined)?.attempts ?? 0) + 1,
   };
-  let refusal = refusalReason(error);
+  let refusal = s.metadata.replacement_reason === 'stream_incomplete' ? s.metadata.replacement_reason : refusalReason(error);
   if (refusal === 'cancelled' && (await offlineStorage.getChunksMeta(id)).some(c => !needsUpload(c) || c.uploaded_at)) {
     refusal = 'partial';
   }
@@ -429,7 +402,7 @@ function offlinePayload(session: LocalKnowledgeSession): StartNowPayload {
   const target_type = options?.target_type ?? 'inbox';
   const { backend_stop_issue: _issue, backend_stop_pending: _pending, replacement_required: _required,
     replacement_reason: _reason, replacement_payload: _body, replaced_session_id: _old, creation_payload: _creation,
-    send_on_gesture: _manual, deferred_visit: _visit, ...metadata } = session.metadata;
+    send_on_gesture: _manual, deferred_visit: _visit, server_partial: _partial, ...metadata } = session.metadata;
   return {
     ...options,
     title: session.title,
@@ -454,6 +427,8 @@ async function prepareDelivery(session: LocalKnowledgeSession, needsDevice: bool
   if (created) {
     const id = s.local_session_id;
     const previous = s.knowledge_session_id;
+    const source = await offlineStorage.getChunksMeta(id);
+    if (!source.some(c => replace || needsUpload(c))) throw new MissingAudio('No local audio to send');
     // Read the E1 replacement snapshot too. Neither a lost response nor an
     // edit between attempts may change the request associated with this key.
     const { creation_payload, replacement_payload, replacement_required, replacement_reason, ...metadata } = s.metadata;
@@ -462,9 +437,10 @@ async function prepareDelivery(session: LocalKnowledgeSession, needsDevice: bool
     s = { ...s, metadata: { ...metadata, backend_stop_pending: true, creation_payload: body } };
     await offlineStorage.saveSession(s);
     const remote = await startNowKnowledgeSession(JSON.parse(body) as StartNowPayload, key);
+    const { server_partial: _partial, stream_capture: _stream, ...uploadedMetadata } = metadata;
     s = { ...s, knowledge_session_id: remote.id, room_id: remote.room_id ?? null, mode: 'online',
       remote_session_id: null, device_id: null,
-      metadata: { ...metadata, backend_stop_pending: true, ...(previous ? { replaced_session_id: previous } : {}) } };
+      metadata: { ...uploadedMetadata, created_from_chunks: true, backend_stop_pending: true, ...(previous ? { replaced_session_id: previous } : {}) } };
     if (replace) {
       await offlineStorage.saveReplacement(s);
       void attachmentsQueueCall(q => q.requeueForReplacement(id));
@@ -523,6 +499,14 @@ function deliver(id: string, options: DeliveryOptions = {}): Promise<Delivery> {
       await startupRepair;
       const s = await offlineStorage.getSession(id);
       if (!s || s.status === 'synced' || s.status === 'mock_synced') return { synced: !!s };
+      if (options.stopping && s.metadata.replacement_reason === 'stream_incomplete') {
+        step = 'stop session';
+        await _stopSessionBackend(s, s.knowledge_session_id!, 'stream');
+        clearTimeout(timer);
+        await timeoutWrite;
+        showSession(s);
+        return { synced: false };
+      }
       if ((!options.manual && s.metadata.send_on_gesture) || (!options.stopping && activeId() === id) || s.metadata.audio_write_failed || s.metadata.audio_missing) {
         return { synced: false };
       }
@@ -532,7 +516,7 @@ function deliver(id: string, options: DeliveryOptions = {}): Promise<Delivery> {
       let ended = options.server && isEndedOnServer(options.server) ? options.server : undefined;
       let refusal = options.refusal;
       if (options.server?.status === 'cancelled') refusal = new ApiError(409, 'Session cancelled', false, 'session_cancelled');
-      if (options.server?.status === 'closed' && missing) refusal = new ApiError(409, 'Session closed', false, 'session_closed');
+      if (options.server?.status === 'closed' && (missing || s.metadata.stream_capture)) refusal = new ApiError(409, 'Session closed', false, 'session_closed');
       if (s.knowledge_session_id && !options.manual && !canRetry(s)) {
         if (refusal && missing && !s.metadata.replacement_required) throw refusal;
         return { synced: !!ended && !missing && await _applySynced(id, ended) };
@@ -622,7 +606,8 @@ async function _reconcileSessions(sessions: LocalKnowledgeSession[], attempted =
 async function _finalizeStop(session: LocalKnowledgeSession, finalMs: number): Promise<void> {
   const { syncMode, isOnline } = get(recorderStore);
   const id = session.local_session_id;
-  const pending = (!!session.knowledge_session_id || (session.metadata.deferred_visit === true && isAuthenticated()))
+  const partial = session.metadata.replacement_reason === 'stream_incomplete';
+  const pending = !partial && (!!session.knowledge_session_id || (session.metadata.deferred_visit === true && isAuthenticated()))
     && syncMode !== 'local' && !session.metadata.send_on_gesture && !session.metadata.audio_write_failed;
   const stopped: LocalKnowledgeSession = {
     ...session, status: 'stopped_local', ended_at: new Date().toISOString(), duration_ms: finalMs,
@@ -630,6 +615,10 @@ async function _finalizeStop(session: LocalKnowledgeSession, finalMs: number): P
   };
   // Persist the finished local recording before the first network call, even when online.
   await offlineStorage.saveSession(stopped);
+  if (partial && isOnline && stopped.knowledge_session_id) {
+    await deliver(id, { stopping: true });
+    return;
+  }
   if (!pending) { showSession(stopped); return; }
   if (!isOnline) { await recordIssue(id, new Error('Offline')); return; }
   update(s => s.currentSession?.local_session_id === id ? { ...s, savingStep: 'uploading' } : s);
@@ -1092,13 +1081,7 @@ export const recorderStore = {
         update((s) => ({ ...s, framesStreamed: stats.framesSent }));
       };
 
-      // Fatal server error — realtime stream cannot be resumed.
-      // Store the code; the stop path will upload the local backup for recovery.
-      streamFatalCode = null;
-      client.onFatal = (code) => {
-        streamFatalCode = code;
-        update((s) => ({ ...s, liveStreamState: 'failed' }));
-      };
+      client.onFatal = () => update(s => ({ ...s, liveStreamState: 'failed' }));
 
       capture.onError = (err: Error) => {
         setError(`PCM capture error: ${err.message}`);
@@ -1122,13 +1105,14 @@ export const recorderStore = {
       // Start local backup recorder on the AMPLIFIED stream for Share Audio support.
       // capture.amplifiedStream has the iOS gain stage applied (×10 on iOS, ×1 elsewhere)
       // so the saved file matches what the VU meter and the transcription pipeline see.
-      localBackupBlobs = [];
-      _startBackupRecorder(capture.amplifiedStream);
+      streamBackup = new StreamBackup(currentSession.local_session_id, () => capture.getElapsedMs(), displayStoredChunk);
+      streamBackup.start(capture.amplifiedStream);
 
       const now = new Date().toISOString();
       const updatedSession: LocalKnowledgeSession = {
         ...currentSession,
         started_at: currentSession.started_at ?? now,
+        metadata: { ...currentSession.metadata, stream_capture: true, mime_type: streamBackup.mimeType },
         status:     'recording_offline',
       };
       await offlineStorage.saveSession(updatedSession);
@@ -1213,16 +1197,10 @@ export const recorderStore = {
     if (get(recorderStore).state !== 'recording_offline') return;
 
     if (pcmCapture) {
-      // PCM stream mode — tears down the whole capture graph, not just the
-      // AudioContext (see pcmCapture.ts: suspend()/resume() alone turned out
-      // unreliable on iOS). The backup recorder's track belongs to that now-
-      // closed context, so stop it outright rather than pause() it — there's
-      // nothing left to resume it onto.
+      // Request the last fragment before tearing down the stream it belongs to.
+      const flushed = streamBackup?.finish();
       await pcmCapture.pause();
-      if (localBackupMR && localBackupMR.state !== 'inactive') {
-        try { localBackupMR.requestData(); } catch { /* already inactive */ }
-        try { localBackupMR.stop(); } catch { /* already inactive */ }
-      }
+      await flushed;
     } else {
       try {
         await recorder?.pause();
@@ -1257,7 +1235,7 @@ export const recorderStore = {
       // AudioContext and amplifiedStream, not the one the old backup
       // recorder was bound to. Start a fresh one on the new stream rather
       // than resuming the old (now-dead) instance.
-      _startBackupRecorder(pcmCapture.amplifiedStream);
+      streamBackup?.start(pcmCapture.amplifiedStream);
     } else {
       try {
         await recorder?.resume();
@@ -1288,101 +1266,25 @@ export const recorderStore = {
     if (pcmCapture && liveClient) {
       const finalMs = pcmCapture.getElapsedMs();
 
-      // Stop audio capture first (no more frames)
+      const backup = streamBackup;
+      const flushed = backup?.finish();
       pcmCapture.stop();
       pcmCapture = null;
-
-      // Drain pending frames, signal backend end-of-recording, then close.
-      // commitAndClose() waits for any in-progress reconnect so the commit
-      // is never silently dropped when the socket is temporarily down.
-      await liveClient.commitAndClose();
-      const droppedFrames = liveClient.droppedFrames;
+      const client = liveClient;
+      const [complete] = await Promise.all([client.commitAndClose().catch(() => false), flushed]);
       liveClient = null;
-
-      // Stop backup recorder and save local copy for Share Audio
-      if (localBackupMR && localBackupMR.state !== 'inactive') {
-        await new Promise<void>((resolve) => {
-          localBackupMR!.onstop = () => resolve();
-          if (localBackupMR!.state === 'paused') localBackupMR!.resume();
-          localBackupMR!.stop();
-        });
-      }
-      if (localBackupBlobs.length > 0) {
-        const merged = new Blob(localBackupBlobs, { type: localBackupMimeType || 'audio/webm' });
-        const meta: AudioChunkMetadata = {
-          local_chunk_id:   generateLocalId(),
-          local_session_id: currentSession.local_session_id,
-          chunk_index:      0,
-          start_ms:         0,
-          end_ms:           finalMs,
-          mime_type:        localBackupMimeType || 'audio/webm',
-          size_bytes:       merged.size,
-          saved_at:         new Date().toISOString(),
-          uploaded_at:      null,
-          // Stream mode: audio already sent via WebSocket — this blob is kept only for
-          // Share Audio (offline export). Mark 'backup_only' so _flushUploads ignores it
-          // and doesn't upload it again via /audio-chunks.
-          status:           'backup_only',
-        };
-        await offlineStorage.saveChunk(meta, merged);
-        const sessionWithMime: LocalKnowledgeSession = {
-          ...currentSession,
-          metadata: { ...currentSession.metadata, mime_type: meta.mime_type, chunk_duration_ms: finalMs },
-        };
-        await offlineStorage.saveSession(sessionWithMime);
-        update((s) => ({ ...s, chunks: [meta], totalSizeBytes: merged.size, currentSession: sessionWithMime }));
-      }
-      localBackupMR    = null;
-      localBackupBlobs = [];
-
-      // If the transport dropped frames (network truncation), tag the session
-      // so the UI or a future recovery flow can surface it to the user.
-      if (droppedFrames > 0) {
-        const latest = get(recorderStore).currentSession ?? currentSession;
-        const taggedSession: LocalKnowledgeSession = {
-          ...latest,
-          metadata: { ...latest.metadata, server_partial: true, dropped_frames: droppedFrames },
-        };
-        await offlineStorage.saveSession(taggedSession);
-        update((s) => ({ ...s, currentSession: taggedSession }));
-      }
-
-      // If the server declared realtime_resume_unavailable, the WebSocket
-      // stream is unrecoverable. Upload the full local backup via
-      // /audio-recovery so the backend can reassemble and re-transcribe.
-      // The local backup is preserved regardless (backup_only status, never
-      // auto-deleted) so manual recovery is always possible.
-      if (streamFatalCode === 'realtime_resume_unavailable') {
-        const sess = get(recorderStore).currentSession ?? currentSession;
-        const ksId = sess.knowledge_session_id;
-        if (ksId) {
-          // Retrieve the blob we just saved to IndexedDB
-          const backupChunks = await offlineStorage.getChunksMeta(sess.local_session_id);
-          const backupChunk  = backupChunks.find(c => c.status === 'backup_only');
-          if (backupChunk) {
-            const backupData = await offlineStorage.getChunkBlob(backupChunk.local_chunk_id);
-            if (backupData) {
-              try {
-                await audioRecovery(
-                  ksId,
-                  sess.device_id ?? '',
-                  sess.local_session_id, // stable UUID — safe to retry
-                  finalMs,
-                  backupData,
-                  backupChunk.mime_type,
-                );
-              } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
-                console.error('[recorderStore] audio-recovery upload failed:', msg);
-                // Non-fatal — local backup preserved; user can retry from Sessions
-              }
-            }
-          }
+      streamBackup = null;
+      const metadata = { ...currentSession.metadata };
+      if (!complete) {
+        metadata.server_partial = true;
+        metadata.dropped_frames = client.droppedFrames;
+        metadata.replacement_required = true;
+        metadata.replacement_reason = 'stream_incomplete';
+        if (backup?.failed || !(await offlineStorage.getChunksMeta(currentSession.local_session_id)).length) {
+          metadata.audio_write_failed = true;
         }
-        streamFatalCode = null;
       }
-
-      await _finalizeStop(get(recorderStore).currentSession ?? currentSession, finalMs);
+      await _finalizeStop({ ...currentSession, metadata }, finalMs);
       return;
     }
 
@@ -1460,9 +1362,8 @@ export const recorderStore = {
     pcmCapture = null;
     liveClient?.close();
     liveClient = null;
-    if (localBackupMR && localBackupMR.state !== 'inactive') localBackupMR.stop();
-    localBackupMR    = null;
-    localBackupBlobs = [];
+    void streamBackup?.finish();
+    streamBackup = null;
     finishWrites = null;
     recorder?.release();
     recorder = null;

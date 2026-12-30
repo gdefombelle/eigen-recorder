@@ -7,18 +7,9 @@
 // Connection lifecycle:
 //   idle → connecting → streaming ↔ reconnecting → failed
 //
-// Reliability guarantees:
-//   • Frames produced during reconnect are buffered (up to MAX_PENDING_FRAMES).
-//   • On reconnect, unACKed frames are moved back to the replay buffer so no
-//     audio is silently lost during a disconnect, even mid-drain.
-//   • The server's next_frame_index (from session_ack / frame_ack) is used to
-//     skip already-confirmed frames in the replay, preventing duplicates.
-//   • commitAndClose() drains the buffer, waits for server ACKs (if supported),
-//     then sends session_commit. Commit is never dropped while reconnecting.
-//   • Back-pressure via ws.bufferedAmount: frames are held locally when the
-//     socket's send queue exceeds MAX_BUFFERED_BYTES.
-//   • { type:"fatal", code:"realtime_resume_unavailable" } halts reconnection
-//     and calls onFatal so the store can trigger audio-recovery upload.
+// Keep sent but unconfirmed frames for replay. Only frame_ack confirms receipt;
+// the reconnect hello's next_frame_index merely tells us where to resume.
+// A complete stream needs a final cumulative acknowledgment and no lost frames.
 //
 // Backend contract:
 //   session_hello (reconnect)  →  { is_reconnect:true, resume_from_frame_index:N }
@@ -67,14 +58,11 @@ function getWsBase(): string {
 // Constants
 // ---------------------------------------------------------------------------
 
-const MAX_RECONNECTS      = 3;
-const RECONNECT_BASE_MS   = 1_500;
+const RECONNECT_WINDOW_MS = 40_000; // server discards the stream after 45 seconds
+const RECONNECT_DELAY_MS  = 1_500;
 const CONNECT_TIMEOUT_MS  = 8_000;
-const ACK_WAIT_TIMEOUT_MS   = 15_000;
-// Max wait for the server's { type:"ack", next_frame_index } after a reconnect hello.
-// After this delay the drain proceeds without server-side dedup info (server still
-// deduplicates by frame_index, so replaying confirmed frames is safe but wasteful).
-const HELLO_ACK_TIMEOUT_MS  = 5_000;
+const ACK_WAIT_TIMEOUT_MS = 15_000;
+const HELLO_ACK_TIMEOUT_MS = 5_000;
 
 // Back-pressure threshold on the socket kernel send buffer.
 const MAX_BUFFERED_BYTES  = 512_000;   // 512 KB
@@ -83,8 +71,7 @@ const MAX_BUFFERED_BYTES  = 512_000;   // 512 KB
 const MAX_PENDING_FRAMES  = 300;       // ~96 s at 320 ms/frame
 const MAX_PENDING_BYTES   = 3_000_000;
 
-// Sliding window of sent-but-not-ACKd frames. Older entries evicted if server
-// doesn't support frame_ack — accepting the same "best effort" loss as before.
+// Eviction is a loss even if the server later acknowledges a higher index.
 const MAX_UNACKED_FRAMES  = 400;       // ~128 s at 320 ms/frame
 
 // ---------------------------------------------------------------------------
@@ -103,36 +90,23 @@ interface PendingFrame {
 export class LiveStreamClient {
   private ws:                 WebSocket | null = null;
   private _state:             LiveStreamState  = 'idle';
-  private _reconnects         = 0;
-  private _closed             = false;
-  private _fatalCode:         string | null    = null;
-
-  // Local frame buffer: holds frames when WS is not OPEN or saturated.
-  private _pending:           PendingFrame[]   = [];
-  private _pendingBytes       = 0;
-
-  // Sent-but-not-ACKd window: frames sent to ws.send() but no frame_ack yet.
-  private _unacked:           Map<number, PendingFrame> = new Map();
-
-  // Server-reported frame index tracking.
-  private _serverNextFrameIndex: number | null = null;
-  private _lastSentFrameIndex    = -1;  // frameIndex of the last _sendDirect() call
-
-  // Diagnostics
-  private _framesSent    = 0;
+  private _closed = false;
+  private _fatalCode: string | null = null;
+  private _pending: PendingFrame[] = [];
+  private _pendingBytes = 0;
+  private _unacked = new Map<number, PendingFrame>();
+  private _lastProducedIndex = -1;
+  private _lastSentFrameIndex = -1;
+  private _lastAckIndex = -1;
+  private _framesSent = 0;
   private _framesDropped = 0;
-  private _lastAckIndex  = -1;
-
-  // Internal flags / waiters
-  private _draining         = false;
-  private _drainPromise:    Promise<void> | null             = null;
-  // Gate that blocks _drainPending() until the server's hello ACK (with
-  // next_frame_index) arrives after a reconnect, so already-confirmed frames
-  // are skipped. Resolved by onmessage or by HELLO_ACK_TIMEOUT_MS.
-  private _helloAckPending  = false;
-  private _helloAckWaiters: Array<() => void>                = [];
-  private _stateWaiters: Array<(s: LiveStreamState) => void> = [];
-  private _ackWaiters:   Array<() => void>                   = [];
+  private _reconnectUntil = 0;
+  private _retryTimer?: ReturnType<typeof setTimeout>;
+  private _deadlineTimer?: ReturnType<typeof setTimeout>;
+  private _socketTimer?: ReturnType<typeof setTimeout>;
+  private _drainTimer?: ReturnType<typeof setTimeout>;
+  private _commitTimer?: ReturnType<typeof setTimeout>;
+  private _resolveCommit?: (complete: boolean) => void;
 
   // Callbacks
   onStateChange?:  (state: LiveStreamState) => void;
@@ -158,407 +132,272 @@ export class LiveStreamClient {
     };
   }
 
-  // ── Connect ───────────────────────────────────────────────────────────────
-
-  async connect(): Promise<void> {
-    this._closed               = false;
-    this._reconnects           = 0;
-    this._fatalCode            = null;
-    this._pending              = [];
-    this._pendingBytes         = 0;
-    this._unacked.clear();
-    this._serverNextFrameIndex = null;
-    this._helloAckPending      = false;
-    this._helloAckWaiters      = [];
-    return this._openSocket();
+  // The recorder creates one client per capture. Capture starts after the first hello.
+  connect(): Promise<void> {
+    this._setState('connecting');
+    return this._openSocket(false);
   }
-
-  // ── Send frame ────────────────────────────────────────────────────────────
-  // Sends a PCM16 frame. If the WebSocket is not OPEN or the send buffer is
-  // saturated, the frame is buffered locally instead of dropped.
 
   sendFrame(pcm: ArrayBuffer, meta: FrameMeta): void {
-    if (
-      this.ws?.readyState === WebSocket.OPEN &&
-      this.ws.bufferedAmount < MAX_BUFFERED_BYTES &&
-      !this._draining
-    ) {
-      this._sendDirect(pcm, meta);
+    if (this._closed || this._state === 'failed') return;
+    if (meta.frameIndex !== this._lastProducedIndex + 1) {
+      this._fail('non_contiguous_frames');
       return;
     }
-    this._bufferFrame(pcm, meta);
+    this._lastProducedIndex = meta.frameIndex;
+    // A newly produced frame must never overtake a replay or a saturated socket.
+    this._pending.push({ pcm, meta });
+    this._pendingBytes += pcm.byteLength;
+    this._limitPending();
+    this._drainPending();
+    if (this._pending.length) this.onStats?.(this.stats);
   }
 
-  // ── Commit + close ────────────────────────────────────────────────────────
-  // Drains the pending buffer, waits for server ACKs (if the server sent any),
-  // sends session_commit, then closes the WebSocket.
-
-  async commitAndClose(): Promise<void> {
-    // Wait for reconnect to finish if one is in progress
-    if (this._state === 'reconnecting') {
-      await this._waitForOpen();
-    }
-    // Wait for the server's hello ACK so _serverNextFrameIndex is set before
-    // we drain. No-op unless a reconnect just completed with pending frames.
-    await this._waitForHelloAck();
-
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      await this._drainPending();
-      // Wait for server ACKs only if the server has already sent at least one
-      // frame_ack (indicating it supports the protocol). If no ACK was ever
-      // received, the server likely doesn't implement it — skip the wait.
-      if (this._lastAckIndex >= 0) {
-        await this._waitForAcks();
-      }
-      this._sendCommit();
-    } else {
-      console.warn(
-        `[LiveStreamClient] commitAndClose: WS not open (state=${this._state}, ` +
-        `fatal=${this._fatalCode}). ` +
-        `Sent: ${this._framesSent}, Dropped: ${this._framesDropped}, ` +
-        `Pending: ${this._pending.length}, Unacked: ${this._unacked.size}`
-      );
-    }
-
-    this.close();
+  commitAndClose(): Promise<boolean> {
+    if (this._closed || this._resolveCommit) return Promise.resolve(false);
+    return new Promise(resolve => {
+      this._resolveCommit = resolve;
+      this._drainPending();
+      this._checkCommit();
+    });
   }
-
-  // ── Close ─────────────────────────────────────────────────────────────────
 
   close(): void {
     this._closed = true;
-    if (this.ws) {
-      this.ws.close(1000, 'session_end');
-      this.ws = null;
-    }
+    this._clearTimers();
+    this._disconnect();
     this._setState('idle');
+    this._resolveCommit?.(false);
+    this._resolveCommit = undefined;
   }
 
-  // ── Private: send helpers ─────────────────────────────────────────────────
-
-  private _sendDirect(pcm: ArrayBuffer, meta: FrameMeta): void {
-    const ws = this.ws!;
-    ws.send(JSON.stringify({
-      type:               'audio_frame_meta',
-      session_id:         this.sessionId,
-      device_id:          this.deviceId,
-      frame_index:        meta.frameIndex,
-      sample_rate:        LIVE_SAMPLE_RATE,
-      channels:           1,
-      encoding:           'pcm_s16le',
-      duration_ms:        FRAME_DURATION_MS,
-      capture_started_ms: meta.startMs,
-      capture_ended_ms:   meta.endMs,
-    }));
-    ws.send(pcm);
-    this._framesSent++;
-    this._lastSentFrameIndex = meta.frameIndex;
-
-    // Track in the unACKd window so we can replay on disconnect
-    this._unacked.set(meta.frameIndex, { pcm, meta });
-    if (this._unacked.size > MAX_UNACKED_FRAMES) {
-      // Evict the oldest entry (lowest frameIndex, first inserted)
-      this._unacked.delete(this._unacked.keys().next().value!);
+  private _checkCommit(): void {
+    if (!this._resolveCommit) return;
+    if (this._state === 'failed' || this._state === 'idle') {
+      this.close();
+      return;
     }
-
-    this.onStats?.(this.stats);
-  }
-
-  private _bufferFrame(pcm: ArrayBuffer, meta: FrameMeta): void {
-    // Drop oldest frame(s) if buffer is at capacity
-    while (
-      this._pending.length >= MAX_PENDING_FRAMES ||
-      this._pendingBytes + pcm.byteLength > MAX_PENDING_BYTES
-    ) {
-      const dropped = this._pending.shift();
-      if (dropped) {
-        this._pendingBytes -= dropped.pcm.byteLength;
-        this._framesDropped++;
-        this.onFrameDropped?.(this._framesDropped);
-      }
+    // A reconnect has its own absolute deadline. Once streaming, bound both
+    // congestion and the wait for frame_ack, even if no ACK has ever arrived.
+    if (this._state !== 'streaming') return;
+    if (this._pending.length || this._unacked.size) {
+      this._commitTimer ??= setTimeout(() => this._commit(false), ACK_WAIT_TIMEOUT_MS);
+      return;
     }
-    this._pending.push({ pcm, meta });
-    this._pendingBytes += pcm.byteLength;
-    this.onStats?.(this.stats);
+    this._commit(this._lastProducedIndex >= 0 && this._lastAckIndex === this._lastProducedIndex
+      && this._framesDropped === 0);
   }
 
-  private _drainPending(): Promise<void> {
-    // If a drain is already running, return the same promise so callers
-    // (including commitAndClose) properly await its completion.
-    if (this._drainPromise !== null) return this._drainPromise;
-    if (this._pending.length === 0) return Promise.resolve();
-
-    this._draining     = true;
-    this._drainPromise = (async () => {
+  private _commit(complete: boolean): void {
+    const resolve = this._resolveCommit;
+    if (!resolve) return;
+    this._resolveCommit = undefined;
+    const ws = this.ws;
+    let sent = false;
+    if (ws?.readyState === WebSocket.OPEN && this._state === 'streaming') {
       try {
-        while (this._pending.length > 0) {
-          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) break;
-          if (this.ws.bufferedAmount > MAX_BUFFERED_BYTES) {
-            await new Promise(r => setTimeout(r, 50));
-            continue;
-          }
-          const frame = this._pending[0];
-          // Skip frames the server already confirmed via next_frame_index.
-          // The server deduplicates by frameIndex, but skipping here avoids
-          // unnecessary network round-trips for already-confirmed frames.
-          if (
-            this._serverNextFrameIndex !== null &&
-            frame.meta.frameIndex < this._serverNextFrameIndex
-          ) {
-            this._pending.shift();
-            this._pendingBytes -= frame.pcm.byteLength;
-            continue;
-          }
-          this._pending.shift();
-          this._pendingBytes -= frame.pcm.byteLength;
-          this._sendDirect(frame.pcm, frame.meta);
-        }
-      } finally {
-        this._draining     = false;
-        this._drainPromise = null;
+        ws.send(JSON.stringify({
+          type: 'session_commit', session_id: this.sessionId, device_id: this.deviceId,
+        }));
+        sent = ws.readyState === WebSocket.OPEN && !this._fatalCode;
+      } catch {
+        // Device stop is still attempted separately by the recorder.
       }
-    })();
-    return this._drainPromise;
-  }
-
-  private _sendCommit(): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(JSON.stringify({
-      type:       'session_commit',
-      session_id: this.sessionId,
-      device_id:  this.deviceId,
-    }));
-  }
-
-  // ── Private: waiters ──────────────────────────────────────────────────────
-
-  private _waitForHelloAck(): Promise<void> {
-    if (!this._helloAckPending) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      let timer: ReturnType<typeof setTimeout> | null = null;
-
-      const handler = () => {
-        // Called either by onmessage (ACK arrived) or by the timeout below.
-        if (timer !== null) { clearTimeout(timer); timer = null; }
-        resolve();
-      };
-      this._helloAckWaiters.push(handler);
-
-      timer = setTimeout(() => {
-        timer = null;
-        // Timeout: mark done and unblock ALL active waiters (not just this one),
-        // so a concurrent commitAndClose() doesn't wait a second full timeout.
-        this._helloAckPending = false;
-        console.warn(
-          `[LiveStreamClient] hello ACK wait timed out after ${HELLO_ACK_TIMEOUT_MS}ms; ` +
-          'draining without server-side dedup info'
-        );
-        const waiters = this._helloAckWaiters.splice(0);
-        waiters.forEach(fn => fn());
-      }, HELLO_ACK_TIMEOUT_MS);
-    });
-  }
-
-  private _waitForOpen(): Promise<void> {
-    if (this._state === 'streaming' || this._state === 'failed' || this._closed) {
-      return Promise.resolve();
     }
-    return new Promise<void>((resolve) => {
-      const timeout = setTimeout(() => {
-        this._stateWaiters = this._stateWaiters.filter(fn => fn !== handler);
-        resolve();
-      }, MAX_RECONNECTS * RECONNECT_BASE_MS * 2 + CONNECT_TIMEOUT_MS);
-
-      const handler = (s: LiveStreamState) => {
-        if (s === 'streaming' || s === 'failed' || this._closed) {
-          clearTimeout(timeout);
-          this._stateWaiters = this._stateWaiters.filter(fn => fn !== handler);
-          resolve();
-        }
-      };
-      this._stateWaiters.push(handler);
-    });
+    this.close();
+    resolve(complete && sent);
   }
 
-  private _waitForAcks(): Promise<void> {
-    if (this._unacked.size === 0) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      const timeout = setTimeout(() => {
-        this._ackWaiters = this._ackWaiters.filter(fn => fn !== handler);
-        console.warn(
-          `[LiveStreamClient] ACK wait timed out after ${ACK_WAIT_TIMEOUT_MS}ms. ` +
-          `Unacked: ${this._unacked.size}. Proceeding with commit.`
-        );
-        resolve();
-      }, ACK_WAIT_TIMEOUT_MS);
-
-      const handler = () => {
-        clearTimeout(timeout);
-        resolve();
-      };
-      this._ackWaiters.push(handler);
-    });
+  private _noteLoss(): void {
+    this._framesDropped++;
+    this.onFrameDropped?.(this._framesDropped);
   }
 
-  // ── Private: state ────────────────────────────────────────────────────────
-
-  private _setState(s: LiveStreamState) {
-    this._state = s;
-    this.onStateChange?.(s);
-    const waiters = this._stateWaiters.splice(0);
-    waiters.forEach(fn => fn(s));
+  private _limitPending(): void {
+    while (this._pending.length > MAX_PENDING_FRAMES || this._pendingBytes > MAX_PENDING_BYTES) {
+      this._pendingBytes -= this._pending.shift()!.pcm.byteLength;
+      this._noteLoss();
+    }
   }
 
-  private _wsUrl(): string {
-    return `${getWsBase()}/v1/knowledge-sessions/${this.sessionId}/audio-stream?device_id=${encodeURIComponent(this.deviceId)}`;
+  private _drainPending(): void {
+    const ws = this.ws;
+    if (this._state !== 'streaming' || ws?.readyState !== WebSocket.OPEN) return;
+    while (this._pending.length > 0) {
+      if (ws.bufferedAmount >= MAX_BUFFERED_BYTES) {
+        this._drainTimer ??= setTimeout(() => {
+          this._drainTimer = undefined;
+          this._drainPending();
+        }, 50);
+        return;
+      }
+      const frame = this._pending.shift()!;
+      const { meta, pcm } = frame;
+      this._pendingBytes -= pcm.byteLength;
+      this._unacked.set(meta.frameIndex, frame);
+      if (this._unacked.size > MAX_UNACKED_FRAMES) {
+        this._unacked.delete(this._unacked.keys().next().value!);
+        this._noteLoss();
+      }
+      try {
+        ws.send(JSON.stringify({
+          type: 'audio_frame_meta', session_id: this.sessionId, device_id: this.deviceId,
+          frame_index: meta.frameIndex, sample_rate: LIVE_SAMPLE_RATE, channels: 1,
+          encoding: 'pcm_s16le', duration_ms: FRAME_DURATION_MS,
+          capture_started_ms: meta.startMs, capture_ended_ms: meta.endMs,
+        }));
+        this._lastSentFrameIndex = Math.max(this._lastSentFrameIndex, meta.frameIndex);
+        ws.send(pcm);
+      } catch {
+        if (this.ws === ws) this._reconnect();
+        return;
+      }
+      this._framesSent++;
+      this.onStats?.(this.stats);
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+    }
+    this._checkCommit();
   }
 
-  private _openSocket(isReconnect = false): Promise<void> {
+  private _setState(state: LiveStreamState): void {
+    this._state = state;
+    this.onStateChange?.(state);
+  }
+
+  private _disconnect(): void {
+    const ws = this.ws;
+    this.ws = null; // Ignore delayed close, error and ACK events from this socket.
+    clearTimeout(this._socketTimer);
+    clearTimeout(this._drainTimer);
+    this._drainTimer = undefined;
+    ws?.close(1000, 'session_end');
+  }
+
+  private _clearTimers(): void {
+    clearTimeout(this._retryTimer);
+    clearTimeout(this._deadlineTimer);
+    clearTimeout(this._commitTimer);
+  }
+
+  private _fail(code: string): void {
+    this._fatalCode = code;
+    this._clearTimers();
+    this._disconnect();
+    this._setState('failed');
+    this.onFatal?.(code);
+    this._checkCommit();
+  }
+
+  private _reconnect(): void {
+    if (this._closed || this._fatalCode) return;
+    this._disconnect();
+    clearTimeout(this._commitTimer);
+    this._commitTimer = undefined;
+    if (this._unacked.size > 0) {
+      this._pending = [...this._unacked.values(), ...this._pending];
+      this._pendingBytes = this._pending.reduce((sum, f) => sum + f.pcm.byteLength, 0);
+      this._unacked.clear();
+      this._limitPending();
+    }
+    // Neither a failed TCP attempt nor an open socket without a resume ACK
+    // extends the original grace period.
+    if (!this._reconnectUntil) {
+      this._reconnectUntil = Date.now() + RECONNECT_WINDOW_MS;
+      this._deadlineTimer = setTimeout(() => this._fail('resume_timeout'), RECONNECT_WINDOW_MS);
+    }
+    if (Date.now() >= this._reconnectUntil) return this._fail('resume_timeout');
+    this._setState('reconnecting');
+    this._retryTimer = setTimeout(() => {
+      if (Date.now() >= this._reconnectUntil) return this._fail('resume_timeout');
+      void this._openSocket(true).catch(() => this._reconnect());
+    }, RECONNECT_DELAY_MS);
+  }
+
+  private _openSocket(reconnect: boolean): Promise<void> {
     return new Promise<void>((resolve, reject) => {
-      this._setState('connecting');
-
-      let settled = false;
-      const settle = (err?: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (err) reject(err); else resolve();
-      };
-
-      const ws = new WebSocket(this._wsUrl());
+      const url = getWsBase() + '/v1/knowledge-sessions/' + this.sessionId
+        + '/audio-stream?device_id=' + encodeURIComponent(this.deviceId);
+      const ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
-
-      const timer = setTimeout(() => {
-        ws.close();
-        settle(new Error('WebSocket connection timeout'));
-      }, CONNECT_TIMEOUT_MS);
-
-      ws.onopen = () => {
-        const hello: Record<string, unknown> = {
-          type:         'session_hello',
-          session_id:   this.sessionId,
-          device_id:    this.deviceId,
-          client_type:  'recorder_web',
-          app_version:  'dev',
-          audio_format: {
-            encoding:          'pcm_s16le',
-            sample_rate:       LIVE_SAMPLE_RATE,
-            channels:          1,
-            frame_duration_ms: FRAME_DURATION_MS,
-          },
-        };
-        if (isReconnect) {
-          // Signal the server we are resuming.
-          // resume_from_frame_index = _lastAckIndex + 1 (first unACKd frame).
-          // Using _lastAckIndex avoids announcing an index beyond what the
-          // server confirmed — the backend rejects a resume past its expected
-          // next frame. _lastAckIndex + 1 is the conservative, safe value:
-          //   • -1 → 0 (no ACK received: replay everything)
-          //   • 364 → 365 (server confirmed up to 364: replay from 365)
-          // The server replies with { type:"ack", next_frame_index } to refine.
-          this._serverNextFrameIndex = null; // reset: wait for a fresh ACK
-          hello['is_reconnect']            = true;
-          hello['resume_from_frame_index'] = this._lastAckIndex + 1;
-        }
-        ws.send(JSON.stringify(hello));
-        this._setState('streaming');
-        this._reconnects = 0;
-        settle();
-
-        if (isReconnect && this._pending.length > 0) {
-          // Block the drain until the server's { type:"ack", next_frame_index }
-          // arrives, so we know exactly which frames to skip. Falls back after
-          // HELLO_ACK_TIMEOUT_MS so a non-responsive server doesn't stall forever.
-          this._helloAckPending = true;
-          this._waitForHelloAck().then(() => this._drainPending());
-        } else if (this._pending.length > 0) {
-          this._drainPending();
-        }
+      let opened = false;
+      const lost = () => {
+        if (this.ws !== ws) return;
+        this._disconnect();
+        if (opened || reconnect) {
+          this._reconnect();
+          resolve();
+        } else reject(new Error('WebSocket connection failed'));
       };
-
-      ws.onmessage = (ev) => {
-        if (typeof ev.data !== 'string') return;
-        let msg: Record<string, unknown>;
+      this._socketTimer = setTimeout(lost, CONNECT_TIMEOUT_MS);
+      ws.onerror = lost;
+      ws.onclose = lost;
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        clearTimeout(this._socketTimer);
+        if (reconnect) {
+          this._socketTimer = setTimeout(lost, HELLO_ACK_TIMEOUT_MS);
+        }
         try {
-          msg = JSON.parse(ev.data) as Record<string, unknown>;
+          ws.send(JSON.stringify({
+            type: 'session_hello', session_id: this.sessionId, device_id: this.deviceId,
+            client_type: 'recorder_web', app_version: 'dev',
+            audio_format: {
+              encoding: 'pcm_s16le', sample_rate: LIVE_SAMPLE_RATE,
+              channels: 1, frame_duration_ms: FRAME_DURATION_MS,
+            },
+            ...(reconnect ? { is_reconnect: true, resume_from_frame_index: this._lastAckIndex + 1 } : {}),
+          }));
         } catch {
+          lost();
           return;
         }
-
-        // frame_ack: server confirmed receipt of frames up to last_frame_index.
-        if (msg['type'] === 'frame_ack' && typeof msg['last_frame_index'] === 'number') {
-          const ackIdx = msg['last_frame_index'] as number;
-          this._lastAckIndex = ackIdx;
-          for (const idx of Array.from(this._unacked.keys())) {
-            if (idx <= ackIdx) this._unacked.delete(idx);
-          }
-          // Notify any commit waiters if all sent frames are now confirmed
-          if (this._unacked.size === 0) {
-            const waiters = this._ackWaiters.splice(0);
-            waiters.forEach(fn => fn());
-          }
-          this.onStats?.(this.stats);
+        opened = true;
+        if (!reconnect) {
+          this._setState('streaming');
+          this._drainPending();
         }
-
-        // next_frame_index: server tells us what frame it needs next.
-        // Sent in the hello ACK ({ type:"ack" }) and optionally in frame_ack.
-        if (typeof msg['next_frame_index'] === 'number') {
-          this._serverNextFrameIndex = msg['next_frame_index'] as number;
-          // Unblock any drain waiting for this index after a reconnect hello.
-          if (this._helloAckPending) {
-            this._helloAckPending = false;
-            const waiters = this._helloAckWaiters.splice(0);
-            waiters.forEach(fn => fn());
-          }
-        }
-
-        // fatal: unrecoverable server error — do not reconnect, trigger recovery.
-        if (msg['type'] === 'fatal' && typeof msg['code'] === 'string') {
-          this._fatalCode = msg['code'] as string;
-          this._setState('failed');
-          this.onFatal?.(this._fatalCode);
-        }
+        resolve();
       };
-
-      ws.onerror = () => {
-        if (!settled) settle(new Error('WebSocket connection failed'));
-      };
-
-      ws.onclose = (ev) => {
-        // Do not reconnect after user-initiated close or server fatal error
-        if (this._closed || this._fatalCode) return;
-
-        // Move sent-but-unACKd frames back to the replay buffer.
-        // These were delivered to ws.send() but may not have reached the server
-        // if the socket dropped before the data was flushed.
-        if (this._unacked.size > 0) {
-          const toReplay = Array.from(this._unacked.entries())
-            .sort(([a], [b]) => a - b)
-            .map(([, frame]) => frame);
-          this._pending     = [...toReplay, ...this._pending];
-          this._pendingBytes += toReplay.reduce((sum, f) => sum + f.pcm.byteLength, 0);
-          this._unacked.clear();
+      ws.onmessage = event => {
+        if (this.ws !== ws || typeof event.data !== 'string') return;
+        let msg: Record<string, unknown>;
+        try { msg = JSON.parse(event.data); } catch { return; }
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'fatal') {
+          this._fail(typeof msg.code === 'string' ? msg.code : 'fatal');
+          return;
         }
-
-        if (this._reconnects < MAX_RECONNECTS) {
-          this._reconnects++;
-          this._setState('reconnecting');
-          const delay = RECONNECT_BASE_MS * this._reconnects;
-          setTimeout(() => {
-            if (!this._closed && !this._fatalCode) {
-              this._openSocket(true).catch(() => this._setState('failed'));
-            }
-          }, delay);
-        } else {
-          this._setState('failed');
-          console.warn(
-            `[LiveStreamClient] permanently failed after ${MAX_RECONNECTS} reconnects ` +
-            `(code ${ev.code}). Sent: ${this._framesSent}, ` +
-            `Dropped: ${this._framesDropped}, Pending: ${this._pending.length}, ` +
-            `Unacked: ${this._unacked.size}`
-          );
+        if (msg.type === 'warning' && (msg.code === 'invalid_frame' || msg.code === 'invalid_message')) {
+          this._fail(msg.code);
+          return;
         }
+        if (this._state === 'reconnecting' && msg.type === 'ack' && typeof msg.next_frame_index === 'number') {
+          if (Date.now() >= this._reconnectUntil) return this._fail('resume_timeout');
+          const next = msg.next_frame_index;
+          if (!Number.isSafeInteger(next) || next < this._lastAckIndex + 1 || next > this._lastSentFrameIndex + 1) {
+            return this._fail('invalid_resume_index');
+          }
+          clearTimeout(this._socketTimer);
+          clearTimeout(this._deadlineTimer);
+          this._reconnectUntil = 0;
+          while (this._pending.length && this._pending[0].meta.frameIndex < next) {
+            this._pendingBytes -= this._pending.shift()!.pcm.byteLength;
+          }
+          this._setState('streaming');
+          this._drainPending();
+          return;
+        }
+        if (this._state !== 'streaming' || msg.type !== 'frame_ack') return;
+        const index = msg.last_frame_index;
+        if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0
+          || index > this._lastSentFrameIndex || index <= this._lastAckIndex) return;
+        this._lastAckIndex = index;
+        for (const i of this._unacked.keys()) {
+          if (i <= index) this._unacked.delete(i);
+        }
+        this.onStats?.(this.stats);
+        this._checkCommit();
       };
     });
   }

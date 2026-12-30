@@ -179,7 +179,7 @@ describe('mockUpload — resuming a half-flushed session', () => {
 
   it('still creates the session from scratch when nothing was flushed before', async () => {
     mockGetSession.mockResolvedValue(makeSession()); // no knowledge_session_id / device_id
-    mockGetChunksMeta.mockResolvedValue([]);
+    mockGetChunksMeta.mockResolvedValue([makeChunk()]);
     mockStartNow.mockResolvedValue({ id: 'ks-new', room_id: 'room-new' });
     mockRegisterDevice.mockResolvedValue({ id: 'dev-new' });
     mockStop.mockResolvedValue(undefined);

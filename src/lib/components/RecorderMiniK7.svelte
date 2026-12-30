@@ -55,7 +55,6 @@
   let authed    = $derived($authStore !== null);
   let deferredVisit = $derived(session?.metadata.deferred_visit === true);
   let streamMode = $derived(!deferredVisit && store.syncMode === 'stream');
-  let hasFileAudio = $derived(store.chunks.some(c => c.status !== 'backup_only'));
   let isStreaming = $derived(isRecording && streamMode && store.liveStreamState !== 'idle');
   let missingCount = $derived(store.chunks.filter(needsUpload).length);
   let canSend = $derived(session && isSessionSyncable(session, store.chunks.length, missingCount));
@@ -446,8 +445,8 @@
         />
       {/if}
 
-      <!-- Live stream indicator — during recording in stream mode, and post-stop summary -->
-      {#if isStreaming || (isStopped && streamMode && !hasFileAudio)}
+      <!-- A count of emitted frames cannot tell us whether the server received the recording. -->
+      {#if isStreaming}
         <StreamingIndicator
           liveStreamState={liveState}
           framesStreamed={store.framesStreamed}
@@ -539,7 +538,7 @@
       {/if}
 
       <!-- Post-recording actions (in scroll zone) -->
-      {#if isStopped && store.state !== 'mock_synced' && store.state !== 'synced'}
+      {#if isStopped && (store.state === 'stopped_local' || session?.metadata.replacement_required)}
         <div class="post-actions animate-fade-in">
           {#if session?.metadata.audio_write_failed}
             <div class="stop-warning" role="alert">{trRec.audioWriteFailed}</div>
@@ -575,16 +574,6 @@
               </button>
               <p class="signin-sync-hint">{t().auth.signInHint}</p>
             {/if}
-          {:else if !hasFileAudio && !session?.metadata.audio_write_failed && streamMode}
-            <!-- Was live-streamed via PCM WebSocket -->
-            <div class="stream-done" class:stream-failed={liveState === 'failed'}>
-              <span class="stream-done-icon">◈</span>
-              {#if liveState === 'failed'}
-                <span>Stream interrupted — audio may be partial</span>
-              {:else}
-                <span>{store.framesStreamed} frames streamed to EigenVertex</span>
-              {/if}
-            </div>
           {/if}
 
           <button class="btn btn-ghost btn-full" onclick={() => goto('/recorder')}>Back to sessions</button>
@@ -842,26 +831,6 @@
     padding: 2px 6px;
     border-radius: var(--r-sm);
   }
-
-  /* ── Stream done summary ── */
-  .stream-done {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 14px;
-    background: var(--ev-blue-bg);
-    border: 1px solid rgba(154,209,255,0.25);
-    border-radius: var(--radius-md);
-    font-size: 0.82rem;
-    color: var(--ev-text-dim);
-  }
-  .stream-done.stream-failed {
-    background: rgba(245,158,11,0.06);
-    border-color: rgba(245,158,11,0.25);
-    color: var(--ev-orange);
-  }
-  .stream-done-icon { color: var(--ev-blue); font-size: 1rem; }
-  .stream-failed .stream-done-icon { color: var(--ev-orange); }
 
   /* ── Live Room row (open + share) ── */
   .live-room-row {

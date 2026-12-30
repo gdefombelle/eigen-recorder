@@ -12,7 +12,7 @@ const storage = {
   async saveReplacement(session: LocalKnowledgeSession) {
     sessions.set(session.local_session_id, structuredClone(session));
     for (const [id, chunk] of chunks) {
-      if (chunk.local_session_id === session.local_session_id && chunk.status !== 'backup_only') {
+      if (chunk.local_session_id === session.local_session_id) {
         chunks.set(id, { ...chunk, status: 'saved', uploaded_at: null });
       }
     }
@@ -730,12 +730,46 @@ describe('one startup repair before any retry', () => {
     expect(trace).toEqual([0, 1, 'stop', 'synced']);
   });
 
-  it.each([{ list: [] }, { list: ['backup_only'] }] as { list: AudioChunkStatus[] }[])('leaves $list alone', async ({ list }) => {
-    const original = await legacy('recording_offline', list);
+  it('ignores a local session without chunks', async () => {
+    const original = await legacy('recording_offline', []);
     const { recorderStore: store } = await loadStore();
     await store.init();
     expect(await storage.getSession('local')).toEqual(original);
-    expect(await statuses()).toEqual(list);
+  });
+
+  it.each(['recording_offline', 'paused', 'synced'] as const)('holds a %s incomplete stream for manual replacement', async status => {
+    const original = await legacy(status, ['backup_only', 'backup_only']);
+    if (status === 'synced') {
+      await storage.saveSession({ ...original, metadata: { ...original.metadata, server_partial: true } });
+    }
+    const { recorderStore: store, isSessionSyncable } = await loadStore();
+    await store.init();
+    const held = (await storage.getSession('local'))!;
+    expect(held).toMatchObject({
+      status: 'stopped_local', duration_ms: 10000,
+      metadata: { replacement_reason: 'stream_incomplete', replacement_required: true },
+    });
+    expect(isSessionSyncable(held, 2, 0)).toBe(true);
+    server.mockResolvedValue({ status: 'completed', ended_at: original.ended_at });
+    const restart = await loadStore();
+    await restart.recorderStore.init();
+    await restart.recorderStore.autoSyncPending();
+    expect(await storage.getSession('local')).toEqual(held);
+    expect(await statuses()).toEqual(['backup_only', 'backup_only']);
+    expect(trace).toEqual([]);
+    await restart.recorderStore.mockUpload('local');
+    expect(replacementChunks()).toEqual([0, 1]);
+    expect(await statuses()).toEqual(['uploaded', 'uploaded']);
+    expect((await storage.getSession('local'))?.metadata.server_partial).not.toBe(true);
+  });
+
+  it('cannot create and mark an empty replacement as sent', async () => {
+    const original = await legacy('stopped_local', []);
+    await storage.saveSession({ ...original, metadata: { ...original.metadata, replacement_required: true } });
+    const { recorderStore: store } = await loadStore();
+    expect(await store.mockUpload('local')).toBe(false);
+    expect(create).not.toHaveBeenCalled();
+    expect((await storage.getSession('local'))?.status).toBe('stopped_local');
   });
 
   it('skips the active recording, including when paused', async () => {
