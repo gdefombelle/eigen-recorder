@@ -35,7 +35,13 @@ class Capture {
   getElapsedMs() { return 12_800; }
   getMicLevel() { return 0; }
 }
+let capture: Native;
 class Native extends Capture {
+  constructor() { super(); capture = this; }
+  onInterrupted?: () => void;
+  onAutoResumed?: () => void;
+  pause = vi.fn();
+  resume = vi.fn().mockRejectedValue(new Error('busy'));
   mimeType = 'audio/x-caf';
   async stop() {
     // All callbacks fire together at native stop, without awaiting their writes.
@@ -117,6 +123,32 @@ describe('stop waits for local audio', () => {
       status: 'stopped_local', duration_ms: 12800, ended_at: expect.any(String),
       metadata: { mime_type: native ? 'audio/x-caf' : 'audio/webm', backend_stop_pending: true },
     });
+  });
+
+  it('keeps the interrupted screen and Stop available when a manual retry is refused', async () => {
+    const store = await start('native');
+    capture.onInterrupted!();
+    await store.resumeRecording();
+    expect(get(store)).toMatchObject({ state: 'paused', wasInterrupted: true, elapsedMs: 12_800 });
+    capture.onAutoResumed!();
+    expect(get(store)).toMatchObject({ state: 'recording_offline', wasInterrupted: false });
+    capture.onInterrupted!();
+    const stop = store.stopRecording();
+    await vi.advanceTimersByTimeAsync(100);
+    await stop;
+    const saved = (await storage.getSession('one'))!;
+    expect(saved.status).toBe('stopped_local');
+    expect(saved.metadata.audio_write_failed).not.toBe(true);
+    expect(await savedAudio('one')).toEqual(['a', 'b', 'c']);
+  });
+
+  it('forwards a pause during recovery and ignores a stale automatic resume', async () => {
+    const store = await start('native');
+    capture.onInterrupted!();
+    await store.pauseRecording();
+    expect(capture.pause).toHaveBeenCalledOnce();
+    capture.onAutoResumed!();
+    expect(get(store)).toMatchObject({ state: 'paused', wasInterrupted: false });
   });
 
   it('prevents a delayed callback from reverting the finished session or writing into the next one', async () => {

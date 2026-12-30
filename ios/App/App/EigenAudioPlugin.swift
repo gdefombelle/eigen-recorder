@@ -108,18 +108,7 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private var chunkDurMs:   Int    = 5000
     private var recordSettings: [String: Any] = [:]
 
-    private var sessionStartDate: Date?
-    private var pauseStartDate:   Date?
-    private var pausedAccumMs:    Double = 0
-    private var isPaused:         Bool   = false
-    private var currentChunkStart: Double = 0
-
-    // True while paused BECAUSE of a system interruption (call, Siri, another app, the
-    // OS reclaiming the session in the background) rather than a user tap on Pause —
-    // distinguishes "the system did this" from "the user did this" for the JS layer,
-    // and tells handleInterruption(_:) .ended whether an end-of-interruption event is
-    // actually ours to act on.
-    private var isInterrupted: Bool = false
+    private var continuity = RecordingContinuity()
 
     // Only the timeline is retained. The M4A payload stays on disk until readChunk.
     private struct Chunk: Codable {
@@ -157,13 +146,14 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         // The timer, interruption callbacks and all recorder transitions are serialized.
-        guard recorder == nil, let id = call.getString("sessionId"),
+        guard continuity.phase == .idle, recorder == nil, let id = call.getString("sessionId"),
               let dir = chunkDirectory(id) else {
             call.reject("Invalid session or recording already in progress"); return
         }
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            guard try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty else {
+            let contents = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+            guard contents.allSatisfy({ $0 == "_recording.m4a" }) else {
                 call.reject("Recording folder is already in use"); return
             }
         } catch {
@@ -184,10 +174,7 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         manifest         = []
         writeFailed      = false
         chunkIndex       = 0
-        pausedAccumMs    = 0
-        isPaused         = false
-        pauseStartDate   = nil
-        currentChunkStart = 0
+        continuity = RecordingContinuity()
 
         // 1. Configure AVAudioSession
         let session = AVAudioSession.sharedInstance()
@@ -234,18 +221,17 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         ]
 
         // 3. Start first chunk
-        sessionStartDate = Date()
         guard startNextRecorder() else {
             call.reject("Failed to start recorder")
             return
         }
 
+        continuity.started()
         scheduleRotation()
         levelTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
             self?.updateLevels()
         }
 
-        isInterrupted = false
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleInterruption(_:)),
             name: AVAudioSession.interruptionNotification,
@@ -256,145 +242,105 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     // ── Audio session interruption ──────────────────────────────────────────
-    //
-    // iOS can force the audio session inactive at any moment — a phone call, Siri,
-    // another app, or the OS reclaiming it in the background — and recording stops
-    // underneath the app with no call into this plugin. Without this observer the
-    // app has no way to know: the exact bug behind a flight-recorded note where
-    // Resume reported success but the mic had gone silent after the plane's PA
-    // system (or the screen locking) interrupted the session.
-    //
-    // On .began: pause exactly like a user-initiated pause (so JS sees consistent
-    // state either way) and notify JS so the UI shows "Interrupted", not a running
-    // timer over dead air.
-    // On .ended: iOS reports whether it considers resuming appropriate
-    // (.shouldResume). If so, attempt it automatically; the app was never aware
-    // the interruption happened, so an automatic, successful recovery is strictly
-    // better UX than forcing a manual tap. If auto-resume isn't offered or fails,
-    // stay paused and let JS offer an explicit Resume — reusing resumeRecording(),
-    // which already reports success/failure accurately.
 
     @objc private func handleInterruption(_ notification: Notification) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { self.handleInterruption(notification) }
             return
         }
-        guard recorder != nil else { return }
         guard let info = notification.userInfo,
-              let typeValue = info[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: typeValue)
+              let value = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: value)
         else { return }
 
         switch type {
         case .began:
-            guard !isPaused else { return } // already paused (manual or a prior interruption)
-            chunkTimer?.invalidate(); chunkTimer = nil
-            recorder?.pause()
-            pauseStartDate  = Date()
-            isPaused        = true
-            isInterrupted   = true
-            _levelL = 0; _levelR = 0
-            notifyListeners("recordingInterrupted", data: [:])
-
+            guard continuity.phase == .recording || continuity.phase == .retrying else { return }
+            // A call also suspends retries between files, when recorder is nil.
+            suspendCapture()
+            if continuity.interruptionBegan() { signalInterruption() }
         case .ended:
-            guard isInterrupted else { return } // this .ended isn't closing an interruption we paused for
-            isInterrupted = false
-
-            var shouldResume = false
-            if let optionsValue = info[AVAudioSessionInterruptionOptionKey] as? UInt {
-                shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsValue).contains(.shouldResume)
-            }
-
-            if shouldResume && attemptAutoResume() {
-                notifyListeners("recordingResumed", data: [:])
+            guard continuity.phase == .interrupted else { return }
+            let options = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let resume = AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
+            if continuity.interruptionEnded(shouldResume: resume) {
+                attemptAutoResume()
             } else {
                 notifyListeners("recordingInterruptionEnded", data: ["canAutoResume": false])
             }
-
         @unknown default:
             break
         }
     }
 
-    /// Mirrors resumeRecording()'s recovery steps for the one caller that cannot
-    /// reject a CAPPluginCall back to JS — there is no pending call here, only a
-    /// system notification. Kept separate (small duplication) rather than reusing
-    /// resumeRecording() directly, so a change to the user-initiated path's error
-    /// reporting can't silently change automatic-recovery behavior and vice versa.
-    private func attemptAutoResume() -> Bool {
-        guard isPaused, let recorder else { return false }
-        do {
-            try AVAudioSession.sharedInstance().setActive(true)
-        } catch {
-            return false
-        }
-        guard recorder.record() else { return false }
-
-        if let ps = pauseStartDate {
-            pausedAccumMs += Date().timeIntervalSince(ps) * 1000
-        }
-        isPaused = false
-        scheduleRotation()
-        return true
+    private func signalInterruption() {
+        _levelL = 0; _levelR = 0
+        notifyListeners("recordingInterrupted", data: ["elapsedMs": continuity.elapsedMs])
     }
 
-    // ── pauseRecording ─────────────────────────────────────────────────────
+    private func suspendCapture() {
+        chunkTimer?.invalidate(); chunkTimer = nil
+        _ = elapsedMs()
+        recorder?.pause()
+        _levelL = 0; _levelR = 0
+    }
+
+    // Rotation and retry share one one-shot timer, always on the main queue.
+    private func scheduleRetry() {
+        guard continuity.phase == .retrying else { return }
+        chunkTimer?.invalidate()
+        chunkTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
+            self?.attemptAutoResume()
+        }
+    }
+
+    private func attemptAutoResume() {
+        guard continuity.phase == .retrying else { return }
+        if continuity.recover(using: {
+            do {
+                try AVAudioSession.sharedInstance().setActive(true)
+            } catch {
+                return false
+            }
+            return recorder?.record() ?? startNextRecorder()
+        }) {
+            scheduleRotation()
+            notifyListeners("recordingResumed", data: [:])
+        } else {
+            scheduleRetry()
+        }
+    }
 
     @objc func pauseRecording(_ call: CAPPluginCall) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { self.pauseRecording(call) }
             return
         }
-        guard !isPaused else { call.resolve(); return }
-        chunkTimer?.invalidate()
-        chunkTimer = nil
-        recorder?.pause()
-        pauseStartDate = Date()
-        isPaused = true
-        _levelL = 0; _levelR = 0
+        suspendCapture()
+        continuity.pause()
         call.resolve()
     }
-
-    // ── resumeRecording ────────────────────────────────────────────────────
 
     @objc func resumeRecording(_ call: CAPPluginCall) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { self.resumeRecording(call) }
             return
         }
-        guard isPaused else { call.resolve(); return }
-        guard let recorder else {
-            call.reject("No active recorder to resume.", "NO_RECORDER")
-            return
-        }
-
-        // Try resuming on the session as-is first. Reactivating unconditionally
-        // (the previous version of this fix) reset the Voice Processing I/O unit
-        // on every ordinary manual pause/resume, even though the session was
-        // never actually deactivated — setActive(true) on an already-active
-        // .videoChat/VPIO session can glitch or briefly silence the resumed
-        // audio, which is exactly the "pause, then the transcript after Resume
-        // is gone" symptom. Only reactivate when record() actually fails, which
-        // is also the one case this matters: a pause that outlasted a silent
-        // iOS session teardown (call, Siri, another app, a background reclaim)
-        // with no notification to this plugin.
-        if !recorder.record() {
+        guard continuity.phase != .idle, continuity.phase != .recording else { call.resolve(); return }
+        // Avoid resetting voice processing on an ordinary manual resume.
+        if recorder?.record() != true {
             do {
                 try AVAudioSession.sharedInstance().setActive(true)
             } catch {
                 call.reject("Could not reactivate the audio session.", "SESSION_REACTIVATE_FAILED", error)
                 return
             }
-            guard recorder.record() else {
+            guard recorder?.record() ?? startNextRecorder() else {
                 call.reject("The system declined to resume recording.", "RECORD_FAILED")
                 return
             }
         }
-
-        if let ps = pauseStartDate {
-            pausedAccumMs += Date().timeIntervalSince(ps) * 1000
-        }
-        isPaused = false
+        continuity.started()
         scheduleRotation()
         call.resolve()
     }
@@ -409,9 +355,8 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         chunkTimer?.invalidate(); chunkTimer = nil
         levelTimer?.invalidate(); levelTimer = nil
         NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
-        isInterrupted = false
-
         let duration = elapsedMs()
+        continuity.stop()
         finaliseCurrentChunk(endMs: duration)
 
         // Switch to playback so WKWebView can play audio after recording ends.
@@ -427,7 +372,7 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     // ── getElapsedMs ───────────────────────────────────────────────────────
 
     @objc func getElapsedMs(_ call: CAPPluginCall) {
-        call.resolve(["value": elapsedMs()])
+        DispatchQueue.main.async { call.resolve(["value": self.elapsedMs()]) }
     }
 
     // ── Stored recording ──────────────────────────────────────────────────
@@ -474,6 +419,7 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         // stopped between its rename and the atomic replacement of chunks.json.
         let known = Set(chunks.map(\.index))
         let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        if names.contains(where: { $0.hasPrefix("_interrupted-") }) { failed = true }
         let missing = names.compactMap { name -> Int? in
             guard name.hasPrefix("chunk_"), name.hasSuffix(".m4a"),
                   let index = Int(name.dropFirst(6).dropLast(4)), index >= 0,
@@ -530,7 +476,7 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let id = call.getString("sessionId"), let dir = self.chunkDirectory(id) else {
                 call.reject("Invalid session"); return
             }
-            guard self.recorder == nil || self.sessionId.caseInsensitiveCompare(id) != .orderedSame else {
+            guard self.continuity.phase == .idle || self.sessionId.caseInsensitiveCompare(id) != .orderedSame else {
                 call.reject("Cannot delete the active recording"); return
             }
             do {
@@ -626,44 +572,56 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     // ── Private ────────────────────────────────────────────────────────────
 
     private func elapsedMs() -> Double {
-        guard let start = sessionStartDate else { return 0 }
-        let nowPaused: Double
-        if isPaused, let ps = pauseStartDate {
-            nowPaused = pausedAccumMs + Date().timeIntervalSince(ps) * 1000
-        } else {
-            nowPaused = pausedAccumMs
-        }
-        return Date().timeIntervalSince(start) * 1000 - nowPaused
+        if let rec = recorder { continuity.observe(fileMs: rec.currentTime * 1000) }
+        return continuity.elapsedMs
     }
 
     private func startNextRecorder() -> Bool {
-        guard let dir = chunkDirectory(sessionId) else { return false }
+        guard recorder == nil, let dir = chunkDirectory(sessionId) else { return false }
         let url = dir.appendingPathComponent("_recording.m4a")
-        guard !FileManager.default.fileExists(atPath: url.path),
-              let rec = try? AVAudioRecorder(url: url, settings: recordSettings) else { return false }
+        do {
+            if try RecordingContinuity.preserveStaleRecording(at: url) { writeFailed = true }
+        } catch {
+            writeFailed = true
+            return false
+        }
+        guard let rec = try? AVAudioRecorder(url: url, settings: recordSettings) else { return false }
         rec.isMeteringEnabled = true
-        guard rec.prepareToRecord(), rec.record() else { return false }
+        guard rec.prepareToRecord(), rec.record() else {
+            // prepareToRecord can leave an empty container. It was never
+            // recording, unlike an orphan from a previously active file.
+            rec.stop()
+            if FileManager.default.fileExists(atPath: url.path) {
+                let unused = dir.appendingPathComponent("_unused-" + UUID().uuidString + ".m4a")
+                do { try FileManager.default.moveItem(at: url, to: unused) }
+                catch { writeFailed = true }
+            }
+            return false
+        }
         recorder = rec
         return true
     }
 
     private func scheduleRotation() {
-        // Resume continues the same file. Keep its original start time and only
-        // wait out the remaining audio duration, excluding the paused interval.
         chunkTimer?.invalidate()
-        let remainingMs = Double(chunkDurMs) - (elapsedMs() - currentChunkStart)
+        let remainingMs = Double(chunkDurMs) - (elapsedMs() - continuity.chunkStartMs)
         chunkTimer = Timer.scheduledTimer(withTimeInterval: max(0.01, remainingMs / 1000),
                                           repeats: false) { [weak self] _ in self?.rotateChunk() }
     }
 
     private func rotateChunk() {
-        guard recorder != nil, !isPaused else { return }
+        guard continuity.phase == .recording else { return }
+        let running = recorder?.isRecording == true
         let end = elapsedMs()
         finaliseCurrentChunk(endMs: end)
         chunkIndex += 1
-        currentChunkStart = end
-        guard startNextRecorder() else { writeFailed = true; return }
-        scheduleRotation()
+        continuity.closeChunk()
+        if running && startNextRecorder() {
+            scheduleRotation()
+        } else if continuity.recordingFailed() {
+            signalInterruption()
+            scheduleRetry()
+        }
     }
 
     private func finaliseCurrentChunk(endMs: Double) {
@@ -678,7 +636,7 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             try FileManager.default.moveItem(at: rec.url, to: url)
             let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             guard size > 0 else { throw CocoaError(.fileReadCorruptFile) }
-            manifest.append(Chunk(index: chunkIndex, startMs: currentChunkStart, endMs: endMs,
+            manifest.append(Chunk(index: chunkIndex, startMs: continuity.chunkStartMs, endMs: endMs,
                                   mimeType: "audio/mp4", sizeBytes: size,
                                   isStereo: (recordSettings[AVNumberOfChannelsKey] as? Int ?? 1) >= 2))
             try JSONEncoder().encode(manifest).write(to: dir.appendingPathComponent("chunks.json"), options: .atomic)
@@ -689,9 +647,13 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func updateLevels() {
+        guard continuity.phase == .recording else { return }
         guard let rec = recorder, rec.isRecording else {
-            _levelL = 0; _levelR = 0; return
+            // Keep whatever was recorded before the device stopped itself.
+            rotateChunk()
+            return
         }
+        continuity.observe(fileMs: rec.currentTime * 1000)
         rec.updateMeters()
         // AVAudioRecorder returns dB: -160 (silence) to 0 (full scale)
         let dbL = rec.peakPower(forChannel: 0)
@@ -854,7 +816,7 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func startDictation(_ call: CAPPluginCall) {
         // Never interfere with an active capture.
-        if recorder?.isRecording == true || isPaused {
+        if continuity.phase != .idle {
             call.reject("A recording is in progress.", "RECORDING_ACTIVE")
             return
         }

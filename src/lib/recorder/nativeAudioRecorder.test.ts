@@ -232,7 +232,8 @@ describe('native file notifications and manifest catch-up', () => {
     await recorder.start('visit');
     await recorder.pause();
     await recorder.resume();
-    listener('recordingInterrupted')();
+    listener('recordingInterrupted')({ elapsedMs: 30001 });
+    expect(recorder.getElapsedMs()).toBe(30001);
     listener('recordingResumed')();
     listener('recordingInterrupted')();
     listener('recordingInterruptionEnded')({ canAutoResume: false });

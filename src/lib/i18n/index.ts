@@ -91,6 +91,7 @@ const translations = {
       audioEngineWebHelp:      'MediaRecorder · même moteur que la version web et PWA.',
     },
     recorder: {
+      recordingInterrupted: "Enregistrement interrompu. Si la reprise automatique échoue, touchez Reprendre.",
       audioWriteFailed:  "Une partie de l’audio n’a pas pu être enregistrée sur ce téléphone.",
       audioLocal:        (n: number) => n === 1 ? "Un bloc audio reste sur ce téléphone." : n + " blocs audio restent sur ce téléphone.",
       audioPending:      "L'audio est sur ce téléphone. Il partira au retour du réseau.",
@@ -354,6 +355,7 @@ const translations = {
       audioEngineWebHelp:      'MediaRecorder · same engine as the web and PWA versions.',
     },
     recorder: {
+      recordingInterrupted: "Recording interrupted. If it doesn’t resume automatically, tap Resume.",
       audioWriteFailed:  "Part of the audio could not be saved on this phone.",
       audioLocal:        (n: number) => n === 1 ? "One audio chunk is still on this phone." : n + " audio chunks are still on this phone.",
       audioPending:      "The audio is on this phone. It will be sent when you’re back online.",

@@ -1244,10 +1244,10 @@ export const recorderStore = {
       native.onInterrupted = () => {
         if (get(recorderStore).state !== 'recording_offline') return;
         stopTimer();
-        update((s) => ({ ...s, state: 'paused', micLevel: 0, wasInterrupted: true }));
+        update((s) => ({ ...s, state: 'paused', elapsedMs: native.getElapsedMs(), micLevel: 0, wasInterrupted: true }));
       };
       native.onAutoResumed = () => {
-        if (get(recorderStore).state !== 'paused') return;
+        if (get(recorderStore).state !== 'paused' || !get(recorderStore).wasInterrupted) return;
         update((s) => ({ ...s, wasInterrupted: false }));
         transition('recording_offline');
         startTimer();
@@ -1302,7 +1302,8 @@ export const recorderStore = {
   },
 
   async pauseRecording(): Promise<void> {
-    if (get(recorderStore).state !== 'recording_offline') return;
+    const { state, wasInterrupted } = get(recorderStore);
+    if (state !== 'recording_offline' && !(state === 'paused' && wasInterrupted)) return;
 
     if (pcmCapture) {
       // Request the last fragment before tearing down the stream it belongs to.
@@ -1348,6 +1349,9 @@ export const recorderStore = {
       try {
         await recorder?.resume();
       } catch (e) {
+        // A refused tap during automatic recovery must leave Stop and the
+        // upcoming recordingResumed event available on the interrupted screen.
+        if (get(recorderStore).wasInterrupted) return;
         // The native recorder declined to resume — most likely iOS tore down
         // the audio session during the pause (call, Siri, another app, or a
         // background reclaim) and never told this plugin. Surfacing this as

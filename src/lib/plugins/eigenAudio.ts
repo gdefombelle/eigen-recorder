@@ -93,13 +93,13 @@ export interface EigenAudioPlugin {
     cb: (data: { kind: string; message: string }) => void,
   ): Promise<{ remove: () => Promise<void> }>;
 
-  // Fired by EigenAudioPlugin's AVAudioSession.interruptionNotification observer —
+  // Fired on a capture failure or system interruption —
   // a call, Siri, another app, or the OS reclaiming the session can force recording
   // to a stop with no method call from JS. See EigenAudioPlugin.swift's
   // handleInterruption(_:) for the full contract.
   addListener(
     event: 'recordingInterrupted',
-    cb: () => void,
+    cb: (event: { elapsedMs?: number }) => void,
   ): Promise<{ remove: () => Promise<void> }>;
   /** The system interruption ended and the plugin auto-resumed successfully. */
   addListener(

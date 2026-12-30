@@ -426,7 +426,7 @@
            silently capturing nothing. -->
       {#if isPaused && store.wasInterrupted}
         <div class="interrupted-banner" role="status">
-          <span aria-hidden="true">⚠</span> Interrupted by the system — tap Resume to continue.
+          <span aria-hidden="true">⚠</span> {trRec.recordingInterrupted}
         </div>
       {/if}
 

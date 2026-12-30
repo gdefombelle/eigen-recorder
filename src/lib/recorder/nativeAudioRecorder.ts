@@ -18,7 +18,7 @@ export class NativeAudioRecorder {
   onChunk?: (blob: Blob, chunkIndex: number, startMs: number, endMs: number) => void;
   onError?: (err: Error) => void;
   onStop?:  () => void;
-  /** A system interruption (call, Siri, another app, OS reclaim) paused capture with no app action. */
+  /** A system interruption or a capture failure paused recording. */
   onInterrupted?: () => void;
   /** The interruption ended and the plugin resumed capture on its own. */
   onAutoResumed?: () => void;
@@ -57,7 +57,10 @@ export class NativeAudioRecorder {
         // manifest is retried at stop, where any remaining failures are reported.
         void importNativeChunks(sessionId, { index: event.index, onStored: this.onStored }).catch(() => {});
       }));
-      this._listeners.push(await EigenAudio.addListener('recordingInterrupted', () => this.onInterrupted?.()));
+      this._listeners.push(await EigenAudio.addListener('recordingInterrupted', event => {
+        if (event?.elapsedMs !== undefined) this._elapsed = event.elapsedMs;
+        this.onInterrupted?.();
+      }));
       this._listeners.push(await EigenAudio.addListener('recordingResumed', () => this.onAutoResumed?.()));
       this._listeners.push(await EigenAudio.addListener('recordingInterruptionEnded', () => this.onInterruptionEnded?.()));
 
