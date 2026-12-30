@@ -288,8 +288,8 @@ describe('limits', () => {
 });
 
 describe('with the automatic sync sweep (launch / foreground / reconnection)', () => {
-  it('a half-flushed record the server already ended is NOT re-uploaded (no duplicate)', async () => {
-    // recorded offline, partially flushed, backend session exists: isSessionSyncable() alone would re-send its audio
+  it('a server end cannot mark unsent local audio synced without consent', async () => {
+    // A server id with no pending marker must wait for a manual action.
     put(makeSession({ local_session_id: 'half', metadata: { recorded_offline: true, device_name: 'iPhone', backend_stopped: false } }));
     mockServerState.mockResolvedValue({ status: 'completed', ended_at: '2026-11-03T17:45:00Z' });
     const store = await loadStore();
@@ -301,12 +301,12 @@ describe('with the automatic sync sweep (launch / foreground / reconnection)', (
 
     await store.autoSyncPending();
 
-    expect(get1('half').status).toBe('synced');
+    expect(get1('half').status).toBe('stopped_local');
     noAudioSent();
   });
 
-  it('the same record, when the server has NOT ended it, is still re-sent as before (behaviour preserved)', async () => {
-    put(makeSession({ local_session_id: 'half', metadata: { recorded_offline: true, device_name: 'iPhone', backend_stopped: false } }));
+  it('a pending transfer to a recording server resumes', async () => {
+    put(makeSession({ local_session_id: 'half', metadata: { recorded_offline: true, device_name: 'iPhone', backend_stopped: false, backend_stop_pending: true } }));
     mockServerState.mockResolvedValue({ status: 'recording', ended_at: null });
     mockStopDevice.mockResolvedValue(undefined);
     mockUploadChunk.mockResolvedValue(undefined);
@@ -317,8 +317,14 @@ describe('with the automatic sync sweep (launch / foreground / reconnection)', (
     ]);
     (offlineStorage.getChunkBlob as ReturnType<typeof vi.fn>).mockResolvedValue(new Blob(['x']));
 
+    vi.mocked(offlineStorage.updateChunkStatus).mockImplementation(async (id, status) => {
+      const rows = await offlineStorage.getChunksMeta('half');
+      vi.mocked(offlineStorage.getChunksMeta).mockResolvedValue(rows.map(c =>
+        c.local_chunk_id === id ? { ...c, status } : c));
+    });
     await store.autoSyncPending();
 
+    expect(get1('half').status).toBe('synced');
     expect(mockUploadChunk).toHaveBeenCalledTimes(1);
   });
 

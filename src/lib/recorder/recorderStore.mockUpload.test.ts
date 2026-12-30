@@ -24,6 +24,7 @@ import type { LocalKnowledgeSession, AudioChunkMetadata } from './types';
 
 // ── Mocks ────────────────────────────────────────────────────────────────
 
+vi.hoisted(() => vi.stubGlobal('navigator', { onLine: true, userAgent: 'test', platform: 'test' }));
 const mockGetSession       = vi.fn();
 const mockSaveSession      = vi.fn().mockResolvedValue(undefined);
 const mockGetChunksMeta    = vi.fn();
@@ -124,6 +125,16 @@ function makeChunk(overrides: Partial<AudioChunkMetadata> = {}): AudioChunkMetad
 
 beforeEach(() => {
   vi.clearAllMocks();
+  recorderStore.reset();
+  // Reads after a write must reflect the persisted session and each acknowledgement.
+  mockSaveSession.mockImplementation(async (session: LocalKnowledgeSession) => {
+    mockGetSession.mockResolvedValue(structuredClone(session));
+  });
+  mockUpdateChunkStatus.mockImplementation(async (id: string, status: string) => {
+    const saved = await mockGetChunksMeta(mockGetChunksMeta.mock.lastCall?.[0]);
+    mockGetChunksMeta.mockResolvedValue(saved.map((c: AudioChunkMetadata) =>
+      c.local_chunk_id === id ? { ...c, status } : c));
+  });
   mockGetChunkBlob.mockResolvedValue(new Blob(['x']));
   mockUploadChunk.mockResolvedValue(undefined);
 });

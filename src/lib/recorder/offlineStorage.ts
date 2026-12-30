@@ -1,3 +1,4 @@
+import { needsUpload } from './types';
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type {
   LocalKnowledgeSession,
@@ -277,10 +278,11 @@ export const offlineStorage = {
 
   // ── Storage stats ─────────────────────────────────────────
 
-  async getSessionStats(sessionId: string): Promise<{ chunkCount: number; totalBytes: number }> {
+  async getSessionStats(sessionId: string): Promise<{ chunkCount: number; totalBytes: number; missingCount: number }> {
     const chunks = await this.getChunksMeta(sessionId);
     return {
       chunkCount: chunks.length,
+      missingCount: chunks.filter(needsUpload).length,
       totalBytes: chunks.reduce((acc, c) => acc + c.size_bytes, 0),
     };
   },

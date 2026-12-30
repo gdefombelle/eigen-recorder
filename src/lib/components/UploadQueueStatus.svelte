@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { AudioChunkMetadata } from '$lib/recorder/types';
+  import { deriveUploadQueue } from './uploadQueueStatus.logic';
   import { formatBytes } from '$lib/recorder/utils';
 
   import { t, langStore } from '$lib/i18n/index';
@@ -17,16 +18,7 @@
 
   let attachmentsLabel = $derived.by(() => { $langStore; return t().attachments.statLabel; });
 
-  // Exclude backup_only chunks from sync accounting — they were sent via
-  // WebSocket and are kept locally for Share Audio only, not via /audio-chunks.
-  let realChunks  = $derived(chunks.filter((c) => c.status !== 'backup_only'));
-  let uploaded    = $derived(realChunks.filter((c) => c.status === 'uploaded').length);
-  let pending     = $derived(realChunks.filter((c) => c.status === 'saved').length);
-
-  // 'synced'      → POST /stop confirmed by backend (PCM stream mode)
-  // 'mock_synced' → full offline flush completed
-  let isSynced    = $derived(state === 'mock_synced' || state === 'synced');
-  let isUploading = $derived(state === 'mock_uploading');
+  let { realChunks, uploaded, pending, isSynced } = $derived(deriveUploadQueue(chunks, state));
 </script>
 
 <div class="queue-status">
@@ -59,7 +51,7 @@
   {#if pending > 0 && !isSynced}
     <div class="not-uploaded">
       <span class="warn-icon">⚠</span>
-      <span>{pending} chunk{pending > 1 ? 's' : ''} not synced yet — use the button below</span>
+      <span>{t().recorder.audioLocal(pending)}</span>
     </div>
   {/if}
 </div>

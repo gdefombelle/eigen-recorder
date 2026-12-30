@@ -92,6 +92,11 @@ const translations = {
     },
     recorder: {
       audioWriteFailed:  "Une partie de l’audio n’a pas pu être enregistrée sur ce téléphone.",
+      audioLocal:        (n: number) => n === 1 ? "Un bloc audio reste sur ce téléphone." : n + " blocs audio restent sur ce téléphone.",
+      audioPending:      "L'audio est sur ce téléphone. Il partira au retour du réseau.",
+      audioMissing:      "Une partie de l’audio est introuvable sur ce téléphone. L’envoi est suspendu.",
+      sendAudio:         "Envoyer à EigenVertex",
+      sendingAudio:      "Envoi en cours…",
       visitTitle:        'Visite',
       sessionBack:       "Retour",
       sessionType:       "Type de session",
@@ -336,6 +341,11 @@ const translations = {
     },
     recorder: {
       audioWriteFailed:  "Part of the audio could not be saved on this phone.",
+      audioLocal:        (n: number) => n === 1 ? "One audio chunk is still on this phone." : n + " audio chunks are still on this phone.",
+      audioPending:      "The audio is on this phone. It will be sent when you’re back online.",
+      audioMissing:      "Part of the audio is missing on this phone. Uploads are paused.",
+      sendAudio:         "Send to EigenVertex",
+      sendingAudio:      "Sending…",
       visitTitle:        'Visit',
       sessionBack:       "Back",
       sessionType:       "Session Type",

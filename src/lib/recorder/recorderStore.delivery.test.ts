@@ -1,0 +1,309 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { get } from 'svelte/store';
+import type { AudioChunkMetadata, AudioChunkStatus, LocalKnowledgeSession } from './types';
+
+const sessions = new Map<string, LocalKnowledgeSession>();
+const chunks = new Map<string, AudioChunkMetadata>();
+const blobs = new Map<string, Blob>();
+const trace: (number | 'stop' | 'synced')[] = [];
+
+// Reads return fresh copies, including during retries and after a simulated restart.
+const storage = {
+  async saveSession(session: LocalKnowledgeSession) {
+    if (session.status === 'synced' && sessions.get(session.local_session_id)?.status !== 'synced') {
+      trace.push('synced');
+    }
+    sessions.set(session.local_session_id, structuredClone(session));
+  },
+  async getSession(id: string) { return structuredClone(sessions.get(id)); },
+  async getAllSessions() { return structuredClone([...sessions.values()]); },
+  async saveChunk(meta: AudioChunkMetadata, blob: Blob) {
+    chunks.set(meta.local_chunk_id, structuredClone(meta));
+    blobs.set(meta.local_chunk_id, structuredClone(blob));
+  },
+  async getChunksMeta(id: string) {
+    return structuredClone([...chunks.values()].filter(c => c.local_session_id === id)
+      .sort((a, b) => a.chunk_index - b.chunk_index));
+  },
+  getChunkBlob: vi.fn(async (id: string) => structuredClone(blobs.get(id))),
+  async updateChunkStatus(id: string, status: AudioChunkStatus, at?: string) {
+    chunks.set(id, { ...chunks.get(id)!, status, uploaded_at: at ?? null });
+  },
+  async getSessionStats(id: string) {
+    const all = await storage.getChunksMeta(id);
+    return { chunkCount: all.length, totalBytes: all.reduce((n, c) => n + c.size_bytes, 0) };
+  },
+};
+
+const upload = vi.fn();
+const server = vi.fn();
+const create = vi.fn();
+const register = vi.fn();
+const attach = vi.fn();
+const kick = vi.fn();
+const stop = vi.fn();
+vi.mock('./offlineStorage', () => ({ offlineStorage: storage }));
+vi.mock('./knowledgeSessionApi', () => ({
+  startNowKnowledgeSession: create,
+  registerKnowledgeSessionDevice: register,
+  getKnowledgeSessionServerState: server,
+  attachRelatedThreads: attach,
+  buildDevicePayload: () => ({}),
+  toParticipantPayload: (names: string[]) => names.map(name => ({ name })),
+  uploadAudioChunk: (data: { chunk_index: number }) => {
+    trace.push(data.chunk_index);
+    return upload(data);
+  },
+  stopRecordingDevice: (id: string, device: string) => {
+    trace.push('stop');
+    return stop(id, device);
+  },
+}));
+vi.mock('./attachments/attachmentQueue', () => ({ attachmentQueue: { start: vi.fn(), kick } }));
+vi.mock('$lib/auth/auth', () => ({
+  getUser: () => ({ token: 'test' }), isAuthenticated: () => true, authStore: { subscribe: vi.fn() },
+}));
+vi.mock('@capacitor/app', () => ({ App: { addListener: vi.fn() } }));
+vi.mock('./chunkQueue', () => ({ chunkQueue: { init: vi.fn() } }));
+vi.mock('./mockRecorderApi', () => ({ mockRecorderApi: {} }));
+vi.mock('./pcmCapture', () => ({ PcmCapture: vi.fn() }));
+vi.mock('./liveStreamClient', () => ({ LiveStreamClient: vi.fn() }));
+vi.mock('$lib/platform', () => ({ isNative: () => true }));
+vi.mock('./audioEngine', () => ({ getAudioEngine: () => 'native' }));
+vi.mock('./audioRecorder', () => ({ AudioRecorder: vi.fn(), getSupportedMimeType: () => 'audio/webm' }));
+vi.mock('./nativeAudioRecorder', () => ({
+  NativeAudioRecorder: class {
+    mimeType = 'audio/x-caf';
+    onChunk!: (blob: Blob, index: number, start: number, end: number) => void;
+    async start() {}
+    async stop() {
+      for (let i = 0; i < 3; i++) this.onChunk(new Blob([String(i)]), i, i * 5000, (i + 1) * 5000);
+    }
+    getElapsedMs() { return 15_000; }
+    getMicLevel() { return 0; }
+  },
+}));
+
+async function loadStore() {
+  vi.resetModules();
+  vi.stubGlobal('navigator', { onLine: true, userAgent: 'test', platform: 'test' });
+  return import('./recorderStore');
+}
+
+async function seed(statuses: AudioChunkStatus[] = ['saved', 'saved', 'saved'], pending = true) {
+  const date = '2026-01-01T00:00:00.000Z';
+  await storage.saveSession({
+    local_session_id: 'local', knowledge_session_id: 'ks', room_id: 'room', device_id: 'dev',
+    remote_session_id: null, title: 'Visit', session_type: 'field_visit', mode: 'online',
+    subject: '', agenda: '', participants: [], location_label: null,
+    created_at: date, started_at: date, ended_at: '2026-01-01T00:00:15.000Z',
+    status: 'stopped_local', duration_ms: 15000,
+    metadata: { recorded_offline: false, device_name: 'test', backend_stop_pending: pending },
+  });
+  for (const [i, status] of statuses.entries()) {
+    await storage.saveChunk({
+      local_chunk_id: 'c' + i, local_session_id: 'local', chunk_index: i, status,
+      saved_at: date, uploaded_at: status === 'uploaded' ? date : null, size_bytes: 1,
+      mime_type: 'audio/x-caf', start_ms: i * 5000, end_ms: (i + 1) * 5000,
+    }, new Blob([String(i)]));
+  }
+}
+
+async function statuses(id = 'local') {
+  return (await storage.getChunksMeta(id)).map(c => c.status);
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.clearAllMocks();
+  create.mockReset().mockResolvedValue({ id: 'new', room_id: 'new-room' });
+  register.mockReset().mockResolvedValue({ id: 'new-dev' });
+  attach.mockReset().mockResolvedValue(undefined);
+  upload.mockReset().mockResolvedValue(undefined);
+  stop.mockReset().mockResolvedValue(undefined);
+  server.mockReset().mockResolvedValue({ status: 'recording', ended_at: null });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  sessions.clear();
+  chunks.clear();
+  blobs.clear();
+  trace.length = 0;
+});
+
+describe('durable audio delivery', () => {
+  it('creates online, records offline, then sends every chunk before the stop on reconnection', async () => {
+    const { recorderStore: store, isSessionSyncable } = await loadStore();
+    vi.stubGlobal('window', new EventTarget());
+    store.init();
+    const id = await store.createSession({
+      title: 'Visit', session_type: 'field_visit', subject: '', agenda: '',
+      participants: [], location_label: null, knowledge_session_id: null,
+    });
+    window.dispatchEvent(new Event('offline'));
+    await store.startRecording();
+    expect(get(store).state).toBe('recording_offline');
+    await store.stopRecording();
+
+    const saved = (await storage.getSession(id))!;
+    expect(saved).toMatchObject({
+      status: 'stopped_local', knowledge_session_id: 'new', device_id: 'new-dev',
+      metadata: { backend_stop_pending: true, recorded_offline: false },
+    });
+    expect(isSessionSyncable(saved, 3)).toBe(true);
+    expect(trace).toEqual([]);
+
+    window.dispatchEvent(new Event('online'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(stop).toHaveBeenCalledWith('new', 'new-dev');
+    expect(await statuses(id)).toEqual(['uploaded', 'uploaded', 'uploaded']);
+    expect(await storage.getSession(id)).toMatchObject({ status: 'synced', metadata: { backend_stop_pending: false } });
+  });
+
+  it('stops at a rejected chunk and retries the remaining audio after 20 seconds', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed();
+    upload.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('offline'));
+    await store.autoSyncPending();
+    expect(trace).toEqual([0, 1]);
+    expect(await storage.getSession('local')).toMatchObject({
+      status: 'stopped_local', metadata: { backend_stop_pending: true, backend_stop_issue: expect.any(Object) },
+    });
+    expect((await statuses())[0]).toBe('uploaded');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(trace).toEqual([0, 1, 1, 2, 'stop', 'synced']);
+  });
+
+  it('resumes only unconfirmed chunks from storage after restarting the app', async () => {
+    await seed(['uploaded', 'uploading', 'error', 'pending_sync']);
+    upload.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('offline'));
+    await (await loadStore()).recorderStore.autoSyncPending();
+    expect(trace).toEqual([1, 2]);
+    await (await loadStore()).recorderStore.autoSyncPending();
+    expect(trace).toEqual([1, 2, 2, 3, 'stop', 'synced']);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('shares one ordered transfer across overlapping manual and automatic retries', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed();
+    let resume!: () => void;
+    upload.mockReturnValueOnce(new Promise<void>(resolve => { resume = resolve; }));
+    const first = store.autoSyncPending();
+    await vi.advanceTimersByTimeAsync(0);
+    const second = store.mockUpload('local');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(trace).toEqual([0]);
+    resume();
+    await Promise.all([first, second]);
+    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+  });
+
+  it('releases the end screen at the deadline and finishes uploading in the background', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed([]);
+    const current = (await storage.getSession('local'))!;
+    await storage.saveSession({ ...current, status: 'ready', ended_at: null, duration_ms: 0 });
+    await store.loadSession('local');
+    store.setSyncMode('local');
+    await store.startRecording();
+    store.setSyncMode('stream');
+    let resume!: () => void;
+    upload.mockReturnValueOnce(new Promise<void>(resolve => { resume = resolve; }));
+    const stopping = store.stopRecording();
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(get(store).state).toBe('stopping');
+    expect(trace).toEqual([0]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(get(store)).toMatchObject({ state: 'stopped_local', savingStep: null });
+    await stopping;
+    expect((await storage.getSession('local'))?.metadata.backend_stop_pending).toBe(true);
+    resume();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+    expect(get(store).state).toBe('synced');
+  });
+
+  it('sends missing audio before reconciling a completed session, without another stop', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed(['uploaded', 'saved']);
+    server.mockResolvedValue({ status: 'completed', ended_at: '2026-01-01T00:00:15Z' });
+    await store.reconcileWithServer();
+    expect(trace).toEqual([1, 'synced']);
+    expect(await statuses()).toEqual(['uploaded', 'uploaded']);
+  });
+
+  it('respects local mode even if the server is done, then accepts a manual send', async () => {
+    const { recorderStore: store, isSessionSyncable } = await loadStore();
+    await seed(['saved'], false);
+    server.mockResolvedValue({ status: 'completed', ended_at: '2026-01-01T00:00:15Z' });
+    await store.autoSyncPending();
+    expect(trace).toEqual([]);
+    const local = (await storage.getSession('local'))!;
+    expect(local.status).toBe('stopped_local');
+    expect(isSessionSyncable(local, 1)).toBe(true);
+    await store.mockUpload('local');
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
+    expect((await storage.getSession('local'))?.status).toBe('synced');
+  });
+
+  it('keeps unavailable audio pending without claiming upload or rescheduling forever', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed(['saved']);
+    blobs.delete('c0');
+    await store.mockUpload('local');
+    expect(await storage.getSession('local')).toMatchObject({
+      status: 'stopped_local', metadata: { backend_stop_pending: true, audio_missing: true },
+    });
+    expect((await statuses())[0]).not.toBe('uploaded');
+    const reads = storage.getChunkBlob.mock.calls.length;
+    expect(reads).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(600_000);
+    await store.autoSyncPending();
+    expect(storage.getChunkBlob).toHaveBeenCalledTimes(reads);
+    expect(trace).toEqual([]);
+  });
+
+  it('rechecks storage before marking a session synced, even after a successful server stop', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed(['uploaded']);
+    stop.mockImplementationOnce(async () => {
+      const first = chunks.get('c0')!;
+      await storage.saveChunk({ ...first, local_chunk_id: 'late', chunk_index: 1,
+        status: 'saved', uploaded_at: null }, new Blob(['b']));
+    });
+    await store.autoSyncPending();
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(trace).not.toContain('synced');
+    expect((await storage.getSession('local'))?.status).toBe('stopped_local');
+  });
+
+  it('does not deliver the current recording during an automatic or manual retry', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed(['saved']);
+    const current = (await storage.getSession('local'))!;
+    await storage.saveSession({ ...current, status: 'ready', ended_at: null, duration_ms: 0 });
+    await store.loadSession('local');
+    store.setSyncMode('local');
+    await store.startRecording();
+    await store.autoSyncPending();
+    await store.mockUpload('local');
+    expect(get(store).state).toBe('recording_offline');
+    expect((await storage.getSession('local'))?.status).toBe('recording_offline');
+    expect(trace).toEqual([]);
+  });
+
+  it('never sends or relabels the live recording backup', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed(['backup_only']);
+    await store.autoSyncPending();
+    expect(trace).toEqual(['stop', 'synced']);
+    expect(storage.getChunkBlob).not.toHaveBeenCalled();
+    expect(await statuses()).toEqual(['backup_only']);
+  });
+});

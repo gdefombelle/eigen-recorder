@@ -141,7 +141,11 @@ describe('Record Now voice_note after stop — the 0/1 regression', () => {
 
 // ── Pending warning ──────────────────────────────────────────────────────────
 
-describe('pending warning — only for real chunks with status=saved', () => {
+describe('pending warning — all unconfirmed real chunks', () => {
+  it('does not trust a synced label when audio is missing', () => {
+    expect(deriveUploadQueue([chunk('pending_sync'), chunk('uploading'), chunk('error')], 'synced'))
+      .toMatchObject({ isSynced: false, pending: 3 });
+  });
   it('only backup_only chunks → pending = 0, no warning shown', () => {
     const { pending } = deriveUploadQueue(
       [chunk('backup_only'), chunk('backup_only')],

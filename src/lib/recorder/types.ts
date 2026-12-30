@@ -158,6 +158,7 @@ export type RecorderState =
   | 'error';
 
 export interface SessionMetadata {
+  audio_missing?: boolean;
   audio_write_failed?: boolean;
   external_visit?:   VisitReference & { source: 'pytune' };
   recorded_offline:  boolean;
@@ -214,6 +215,10 @@ export interface AudioChunkMetadata {
   saved_at: string;
   uploaded_at: string | null;
   status: AudioChunkStatus;
+}
+
+export function needsUpload(chunk: AudioChunkMetadata): boolean {
+  return chunk.status !== 'uploaded' && chunk.status !== 'backup_only';
 }
 
 export interface AudioChunkData {

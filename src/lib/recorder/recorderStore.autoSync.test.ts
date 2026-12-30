@@ -132,6 +132,15 @@ async function loadStore(online: boolean) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // Reads after a write must reflect the persisted session and each acknowledgement.
+  mockSaveSession.mockImplementation(async (session: LocalKnowledgeSession) => {
+    mockGetSession.mockResolvedValue(structuredClone(session));
+  });
+  mockUpdateChunkStatus.mockImplementation(async (id: string, status: string) => {
+    const saved = await mockGetChunksMeta(mockGetChunksMeta.mock.lastCall?.[0]);
+    mockGetChunksMeta.mockResolvedValue(saved.map((c: AudioChunkMetadata) =>
+      c.local_chunk_id === id ? { ...c, status } : c));
+  });
   _authed = true;
   mockGetChunkBlob.mockResolvedValue(new Blob(['x']));
   mockStartNow.mockResolvedValue({ id: 'ks-new', room_id: 'room-new' });

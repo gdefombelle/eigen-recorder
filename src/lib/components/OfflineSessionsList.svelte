@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { get } from 'svelte/store';
   import { goto } from '$app/navigation';
-  import { langStore } from '$lib/i18n/index';
+  import { langStore, t } from '$lib/i18n/index';
   import { authStore } from '$lib/auth/auth';
   import { recorderStore, isSessionSyncable } from '$lib/recorder/recorderStore';
   import { offlineStorage } from '$lib/recorder/offlineStorage';
@@ -26,7 +26,8 @@
   } = $props();
 
   let sessions: LocalKnowledgeSession[] = $state([]);
-  let statsBySession: Record<string, { chunkCount: number; totalBytes: number }> = $state({});
+  let trRec = $derived.by(() => { $langStore; return t().recorder; });
+  let statsBySession: Record<string, { chunkCount: number; totalBytes: number; missingCount: number }> = $state({});
   let loading     = $state(true);
   let selectMode  = $state(false);
   let selected    = $state<Set<string>>(new Set());
@@ -245,7 +246,8 @@
   // Shared with recorderStore.ts's autoSyncPending() — see isSessionSyncable's
   // own doc comment for why this must not be a second, separately-maintained copy.
   function isSyncable(s: LocalKnowledgeSession): boolean {
-    return isSessionSyncable(s, statsBySession[s.local_session_id]?.chunkCount ?? 0);
+    const stats = statsBySession[s.local_session_id];
+    return isSessionSyncable(s, stats?.chunkCount ?? 0, stats?.missingCount ?? 0);
   }
 
   let syncingIds  = $state<Set<string>>(new Set());
@@ -254,14 +256,14 @@
   let syncBusy    = $derived(syncingIds.size > 0);
 
   async function syncOne(id: string): Promise<string | null> {
-    await recorderStore.mockUpload(id);
+    const synced = await recorderStore.mockUpload(id);
     const st = get(recorderStore);
     if (st.state === 'error') {
       const msg = st.errorMessage ?? S.err;
       recorderStore.clearError();
       return msg;
     }
-    return null;
+    return synced ? null : S.err;
   }
 
   async function syncMany(targets: LocalKnowledgeSession[]) {
@@ -393,7 +395,7 @@
 
     <div class="list">
       {#each sessions as session (session.local_session_id)}
-        {@const stats = statsBySession[session.local_session_id] ?? { chunkCount: 0, totalBytes: 0 }}
+        {@const stats = statsBySession[session.local_session_id] ?? { chunkCount: 0, totalBytes: 0, missingCount: 0 }}
         {@const badge = statusBadge(session.status)}
         {@const isSelected = selected.has(session.local_session_id)}
 
@@ -437,6 +439,13 @@
 
           <!-- Title -->
           <div class="card-title">{session.title}</div>
+          {#if session.metadata.audio_write_failed}
+            <small>{trRec.audioWriteFailed}</small>
+          {:else if session.metadata.audio_missing}
+            <small>{trRec.audioMissing}</small>
+          {:else if stats.missingCount && session.metadata.backend_stop_pending}
+            <small>{trRec.audioPending}</small>
+          {/if}
 
           <!-- Session content CTA — visible for synced/stopped sessions with EigenVertex content -->
           {#if !selectMode && session.knowledge_session_id && (session.status === 'synced' || session.status === 'stopped_local' || session.status === 'mock_synced')}

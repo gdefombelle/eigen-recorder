@@ -27,6 +27,7 @@ import { NativeAudioRecorder } from './nativeAudioRecorder';
 import { PcmCapture } from './pcmCapture';
 import { LiveStreamClient } from './liveStreamClient';
 import { offlineStorage } from './offlineStorage';
+import { needsUpload } from './types';
 import { chunkQueue } from './chunkQueue';
 import { mockRecorderApi } from './mockRecorderApi';
 import { generateLocalId, getBrowserName } from './utils';
@@ -94,9 +95,6 @@ let streamFatalCode: string | null = null;
 let timerInterval: ReturnType<typeof setInterval> | null = null;
 let _creating = false; // idempotence guard
 let _autoSyncing = false; // guards against overlapping autoSyncPending() sweeps
-
-// Tracks upload promises (local mode) so _finalizeStop can flush before POST /stop
-const _inflightUploads = new Map<string, Promise<void>>();
 
 // Starts (or restarts, after a PCM resume rebuilds the capture graph) the
 // local backup recorder on the given stream. Appends into the existing
@@ -230,131 +228,13 @@ async function handleChunk(
     chunks: [...s.chunks, meta],
     totalSizeBytes: s.totalSizeBytes + blob.size,
   }));
-  if (current.state !== 'recording_offline' && current.state !== 'stopping') return;
-
-  // Streaming upload (local mode + stream syncMode)
-  const { syncMode, isOnline, currentSession: sess } = get(recorderStore);
-  if (syncMode === 'stream' && isOnline) {
-    const ksId  = sess?.knowledge_session_id;
-    const devId = sess?.device_id;
-    if (!ksId || !devId) {
-      await offlineStorage.updateChunkStatus(meta.local_chunk_id, 'pending_sync');
-      update((s) => ({
-        ...s,
-        chunks: s.chunks.map((c) =>
-          c.local_chunk_id === meta.local_chunk_id
-            ? { ...c, status: 'pending_sync' as const }
-            : c
-        ),
-      }));
-      return;
-    }
-
-    const uploadPromise = uploadAudioChunk({
-      knowledge_session_id: ksId,
-      device_id:            devId,
-      local_session_id:     meta.local_session_id,
-      chunk_index:          meta.chunk_index,
-      start_ms:             meta.start_ms,
-      end_ms:               meta.end_ms,
-      mime_type:            meta.mime_type,
-      size_bytes:           meta.size_bytes,
-      blob,
-    })
-      .then(async () => {
-        const uploadedAt = new Date().toISOString();
-        await offlineStorage.updateChunkStatus(meta.local_chunk_id, 'uploaded', uploadedAt);
-        if (get(recorderStore).currentSession?.local_session_id !== id) return;
-        update((s) => ({
-          ...s,
-          framesStreamed: s.framesStreamed + 1,
-          chunks: s.chunks.map((c) =>
-            c.local_chunk_id === meta.local_chunk_id
-              ? { ...c, status: 'uploaded' as const, uploaded_at: uploadedAt }
-              : c
-          ),
-        }));
-      })
-      .catch(() => {
-        // Stays 'saved' — _flushUploads will retry on stop
-      })
-      .finally(() => {
-        _inflightUploads.delete(meta.local_chunk_id);
-      });
-    _inflightUploads.set(meta.local_chunk_id, uploadPromise);
-  }
 }
 
-// ── Flush helper (local mode) ────────────────────────────────
-// Waits for in-flight chunk uploads and retries any still-pending.
-// Skipped in PCM stream mode (no local chunks).
-
-async function _flushUploads(session: LocalKnowledgeSession): Promise<void> {
-  if (_inflightUploads.size > 0) {
-    await Promise.allSettled([..._inflightUploads.values()]);
-  }
-
-  const ksId  = session.knowledge_session_id;
-  const devId = session.device_id;
-  if (!ksId || !devId) return;
-
-  const allChunks = await offlineStorage.getChunksMeta(session.local_session_id);
-  const toRetry   = allChunks.filter(
-    (c) => c.status === 'saved' || c.status === 'pending_sync'
-  );
-  if (toRetry.length === 0) return;
-
-  await Promise.allSettled(
-    toRetry.map(async (chunk) => {
-      const blob = await offlineStorage.getChunkBlob(chunk.local_chunk_id);
-      if (!blob) return;
-      try {
-        await uploadAudioChunk({
-          knowledge_session_id: ksId,
-          device_id:            devId,
-          local_session_id:     chunk.local_session_id,
-          chunk_index:          chunk.chunk_index,
-          start_ms:             chunk.start_ms,
-          end_ms:               chunk.end_ms,
-          mime_type:            chunk.mime_type,
-          size_bytes:           chunk.size_bytes,
-          blob,
-        });
-        const uploadedAt = new Date().toISOString();
-        await offlineStorage.updateChunkStatus(chunk.local_chunk_id, 'uploaded', uploadedAt);
-        update((s) => ({
-          ...s,
-          framesStreamed: s.framesStreamed + 1,
-          chunks: s.chunks.map((c) =>
-            c.local_chunk_id === chunk.local_chunk_id
-              ? { ...c, status: 'uploaded' as const, uploaded_at: uploadedAt }
-              : c
-          ),
-        }));
-      } catch {
-        // Stays 'saved' for manual retry later
-      }
-    })
-  );
-}
-
-// ── Syncable predicate ──────────────────────────────────────────
-//
-// True when a local session should be offered — manually (OfflineSessionsList's
-// Sync action) or automatically (autoSyncPending() below) — for sync: never
-// sent (no backend session), or a flush that got created server-side but did
-// not finish (e.g. /stop timed out), with at least one recorded chunk.
-// Exported and shared by both callers so they can never silently disagree
-// about what counts as "pending" — this file already has enough history of
-// bugs caused by two copies of the same rule drifting apart.
-
-const SYNCABLE_STATUSES = new Set(['recording_offline', 'stopped_local', 'paused', 'mock_uploading', 'error']);
-
-export function isSessionSyncable(session: LocalKnowledgeSession, chunkCount: number): boolean {
-  const halfFlushed = !!(session.knowledge_session_id && session.device_id && session.metadata?.recorded_offline);
-  return !session.metadata?.audio_write_failed && SYNCABLE_STATUSES.has(session.status)
-    && (!session.knowledge_session_id || halfFlushed)
-    && chunkCount > 0;
+// This predicate is for explicit user gestures. Automatic retries additionally require consent.
+export function isSessionSyncable(session: LocalKnowledgeSession, chunkCount: number, missingCount = chunkCount): boolean {
+  return !session.metadata.audio_write_failed && !session.metadata.audio_missing
+    && ['recording_offline', 'paused', 'stopped_local', 'mock_uploading', 'error'].includes(session.status)
+    && chunkCount > 0 && (!session.knowledge_session_id || missingCount > 0 || canRetry(session));
 }
 
 // ── Stop-with-retry helper ─────────────────────────────────────
@@ -425,10 +305,6 @@ export async function _stopSessionBackend(
 // 'stopped_local' with `backend_stop_pending`, and the stop is retried — the
 // request already in flight keeps going and is honoured if it lands late.
 //
-// Not covered by autoSyncPending's sweep: a stream-mode session already has a
-// knowledge_session_id, so isSessionSyncable() (which only re-flushes "half
-// flushed" offline sessions) skips it. Hence the dedicated retry below.
-
 export const BACKEND_STOP_DEADLINE_MS = 45_000;
 const STOP_RETRY_DELAYS_MS = [20_000, 60_000, 180_000, 300_000];
 
@@ -441,248 +317,247 @@ export interface BackendStopIssue {
   attempts: number;
 }
 
-type StopOutcome =
-  | { type: 'confirmed' }
-  | { type: 'failed'; error: unknown }
-  /** `late()` starts honouring the still-running request's eventual result; call it once the session is saved. */
-  | { type: 'deadline'; late: () => void };
+type ServerEnd = Awaited<ReturnType<typeof getKnowledgeSessionServerState>>;
+type Delivery = { synced: boolean; error?: string };
+type DeliveryOptions = { manual?: boolean; stopping?: boolean; ended?: ServerEnd };
+const inFlight = new Map<string, Promise<Delivery>>();
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retrying = false;
+let initialized = false;
 
-function _raceStop(p: Promise<void>, ms: number, late: () => void): Promise<StopOutcome> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve({ type: 'deadline', late }), ms);
-    p.then(
-      () => { clearTimeout(timer); resolve({ type: 'confirmed' }); },
-      (error) => { clearTimeout(timer); resolve({ type: 'failed', error }); },
-    );
+function activeId() {
+  const { currentSession, state } = get(recorderStore);
+  return ['recording_offline', 'paused', 'stopping', 'creating_local_session'].includes(state)
+    ? currentSession?.local_session_id : undefined;
+}
+
+function canRetry(s: LocalKnowledgeSession) {
+  return s.status === 'stopped_local' && s.metadata.backend_stop_pending === true
+    && !s.metadata.audio_missing && !s.metadata.audio_write_failed;
+}
+
+function showSession(session: LocalKnowledgeSession, chunks?: AudioChunkMetadata[]) {
+  update(s => s.currentSession?.local_session_id !== session.local_session_id ? s : {
+    ...s, currentSession: session, chunks: chunks ?? s.chunks,
+    state: session.status === 'synced' ? 'synced' : 'stopped_local',
+    elapsedMs: session.duration_ms, micLevel: 0, liveStreamState: 'idle', savingStep: null, errorMessage: null,
   });
 }
 
-function _issueFromError(error: unknown, attempts: number): BackendStopIssue {
-  const apiErr = error instanceof ApiError ? error : null;
-  return {
-    kind:     'error',
-    message:  error instanceof Error ? error.message : String(error),
-    status:   apiErr ? apiErr.status : null,
-    at:       new Date().toISOString(),
-    attempts,
-  };
-}
-
-function _isStopPending(s: LocalKnowledgeSession): boolean {
-  return s.status === 'stopped_local' && !!s.knowledge_session_id && s.metadata?.backend_stop_pending === true;
-}
-
-const _stopsInFlight = new Set<string>();
-let _stopRetryTimer: ReturnType<typeof setTimeout> | null = null;
-let _retryingStops = false;
-
-/**
- * The server ended this record: mark it synced and drop the "stop not confirmed" state. Never touches audio:
- * chunks stay exactly as they are. `onlyFrom` guards against a concurrent writer having moved the session on.
- */
-async function _applySynced(
-  localSessionId: string,
-  extra: Record<string, unknown> = {},
-  onlyFrom?: LocalKnowledgeSession['status'],
-  serverEndedAt?: string | null,
-): Promise<boolean> {
-  const stored = await offlineStorage.getSession(localSessionId);
-  if (!stored || stored.status === 'synced' || stored.metadata.audio_write_failed) return false;
-  if (onlyFrom && stored.status !== onlyFrom) return false;
-  const { backend_stop_issue: _i, ...rest } = stored.metadata;
+async function _applySynced(id: string, ended?: ServerEnd): Promise<boolean> {
+  const stored = await offlineStorage.getSession(id);
+  if (!stored || stored.status !== 'stopped_local' || stored.metadata.audio_write_failed) return false;
+  const chunks = await offlineStorage.getChunksMeta(id);
+  if (chunks.some(needsUpload)) return false;
+  const { backend_stop_issue: _issue, audio_missing: _missing, ...metadata } = stored.metadata;
   const synced: LocalKnowledgeSession = {
-    ...stored,
-    status: 'synced',
-    ended_at: stored.ended_at ?? serverEndedAt ?? null,
-    metadata: { ...rest, backend_stopped: true, backend_stop_pending: false, ...extra },
+    ...stored, status: 'synced', ended_at: stored.ended_at ?? ended?.ended_at ?? null,
+    remote_session_id: stored.knowledge_session_id,
+    metadata: {
+      ...metadata, backend_stopped: true, backend_stop_pending: false,
+      ...(ended ? { reconciled: { at: new Date().toISOString(), server_status: ended.status, server_ended_at: ended.ended_at } } : {}),
+    },
   };
   await offlineStorage.saveSession(synced);
-  if (get(recorderStore).currentSession?.local_session_id === localSessionId) {
-    update((st) => ({ ...st, state: 'synced', currentSession: synced }));
-  }
+  showSession(synced, chunks);
   return true;
 }
 
-async function _markStopConfirmed(localSessionId: string): Promise<void> {
-  await _applySynced(localSessionId);
+class MissingAudio extends Error {}
+
+async function recordIssue(id: string, error: unknown, timeout = false) {
+  const s = await offlineStorage.getSession(id);
+  if (!s || s.status !== 'stopped_local') return;
+  const reason = error instanceof Error ? error.message : String(error);
+  const issue: BackendStopIssue = {
+    kind: timeout ? 'timeout' : get(recorderStore).isOnline ? 'error' : 'offline',
+    message: reason, status: error instanceof ApiError ? error.status : null,
+    at: new Date().toISOString(),
+    attempts: ((s.metadata.backend_stop_issue as BackendStopIssue | undefined)?.attempts ?? 0) + 1,
+  };
+  const failed = {
+    ...s, metadata: { ...s.metadata, backend_stop_pending: true, backend_stop_issue: issue,
+      ...(error instanceof MissingAudio ? { audio_missing: true } : {}) },
+  };
+  await offlineStorage.saveSession(failed);
+  showSession(failed);
+  if (canRetry(failed)) scheduleRetry();
 }
 
-async function _recordStopIssue(localSessionId: string, issue: BackendStopIssue): Promise<void> {
-  const stored = await offlineStorage.getSession(localSessionId);
-  if (!stored || stored.status === 'synced') return;
-  const attempts = ((stored.metadata?.backend_stop_issue as BackendStopIssue | undefined)?.attempts ?? 0) + 1;
-  const next: LocalKnowledgeSession = {
-    ...stored,
-    metadata: { ...stored.metadata, backend_stop_pending: true, backend_stop_issue: { ...issue, attempts } },
+function scheduleRetry(attempt = 0) {
+  if (retryTimer || retrying || attempt >= STOP_RETRY_DELAYS_MS.length) return;
+  retryTimer = setTimeout(async () => {
+    retryTimer = null;
+    retrying = true;
+    try {
+      await recorderStore.autoSyncPending();
+    } finally {
+      retrying = false;
+      if ((await offlineStorage.getAllSessions()).some(canRetry)) scheduleRetry(attempt + 1);
+    }
+  }, STOP_RETRY_DELAYS_MS[attempt]);
+}
+
+function offlinePayload(session: LocalKnowledgeSession) {
+  const knowledge_intent = session.session_type === 'expert_interview'
+    ? 'collect_knowledge' as const : 'personal_note' as const;
+  const { backend_stop_issue: _issue, backend_stop_pending: _pending, ...metadata } = session.metadata;
+  return {
+    title: session.title,
+    session_type: (session.session_type === 'free_recording' ? 'voice_note' : session.session_type) as import('./knowledgeSessionApi').KnowledgeSessionType,
+    subject: session.subject || null, agenda: session.agenda || null,
+    location_label: session.location_label,
+    participants: toParticipantPayload(session.participants),
+    knowledge_intent, target_type: 'inbox' as const, thread_id: session.thread_id ?? null,
+    request_id: session.local_session_id,
+    metadata_json: {
+      ...metadata,
+      capture_routing: { knowledge_intent, target_type: 'inbox', target_corpus_id: null, thread_id: session.thread_id ?? null },
+      sync_surface: 'offline_flush',
+    },
   };
-  await offlineStorage.saveSession(next);
-  if (get(recorderStore).currentSession?.local_session_id === localSessionId) {
-    update((st) => ({ ...st, currentSession: next }));
+}
+
+async function prepareDelivery(session: LocalKnowledgeSession, needsDevice: boolean) {
+  let s = session;
+  const created = !s.knowledge_session_id;
+  if (created) {
+    const remote = await startNowKnowledgeSession(offlinePayload(s));
+    s = { ...s, knowledge_session_id: remote.id, room_id: remote.room_id ?? null, mode: 'online',
+      metadata: { ...s.metadata, backend_stop_pending: true } };
+    await offlineStorage.saveSession(s);
+    await attachRelatedThreads(remote.id, s.related_thread_ids);
   }
+  if (!s.device_id && (created || needsDevice)) {
+    const device = await registerKnowledgeSessionDevice(s.knowledge_session_id!, buildDevicePayload());
+    s = { ...s, device_id: device.id };
+    await offlineStorage.saveSession(s);
+  }
+  if (created) void attachmentsQueueCall(q => q.kick());
+  return s;
 }
 
-/**
- * One stop attempt bounded by the deadline. A request still running at the deadline is NOT cancelled: its
- * eventual result is applied to the stored session (confirmed → synced, failed → reason recorded).
- */
-async function _attemptBackendStop(session: LocalKnowledgeSession, ksId: string, syncMode: SyncMode): Promise<StopOutcome> {
+async function sendMissing(session: LocalKnowledgeSession) {
   const id = session.local_session_id;
-  _stopsInFlight.add(id);
-  const stop = _stopSessionBackend(session, ksId, syncMode);
-  const late = () => {
-    stop.then(
-      () => _markStopConfirmed(id),
-      (e) => _recordStopIssue(id, _issueFromError(e, 0)),
-    ).catch(() => { /* storage unavailable — nothing more can be recorded */ }).finally(() => _stopsInFlight.delete(id));
-  };
-  const outcome = await _raceStop(stop, BACKEND_STOP_DEADLINE_MS, late);
-  if (outcome.type !== 'deadline') _stopsInFlight.delete(id);
-  return outcome;
+  const chunks = await offlineStorage.getChunksMeta(id);
+  for (const chunk of chunks.filter(needsUpload).sort((a, b) => a.chunk_index - b.chunk_index)) {
+    const blob = await offlineStorage.getChunkBlob(chunk.local_chunk_id);
+    if (!blob) throw new MissingAudio('Missing local audio');
+    if (!get(recorderStore).isOnline) throw new Error('Offline');
+    await uploadAudioChunk({
+      knowledge_session_id: session.knowledge_session_id!, device_id: session.device_id!,
+      local_session_id: id, chunk_index: chunk.chunk_index, start_ms: chunk.start_ms,
+      end_ms: chunk.end_ms, mime_type: chunk.mime_type, size_bytes: chunk.size_bytes, blob,
+    });
+    const at = new Date().toISOString();
+    await offlineStorage.updateChunkStatus(chunk.local_chunk_id, 'uploaded', at);
+    update(s => s.currentSession?.local_session_id !== id ? s : {
+      ...s, chunks: s.chunks.map(c => c.local_chunk_id === chunk.local_chunk_id
+        ? { ...c, status: 'uploaded' as const, uploaded_at: at } : c),
+    });
+  }
+  if ((await offlineStorage.getChunksMeta(id)).some(needsUpload)) throw new Error('Incomplete audio');
 }
 
-// ── Reconciliation with the server ─────────────────────────────────────────
-//
-// A record can be ended server-side while the app still says "Local" (the stop response never reached us).
-// Ask the server; if it has ended the record, mark it synced WITHOUT sending any audio.
-//
-// Deliberately limited to 'stopped_local' with a backend id. 'recording_offline' is left alone: that is an
-// interrupted recording whose local audio can be LONGER than what the server received, and calling it synced
-// would stop the remainder from ever being sent.
+// Keep the lock until the actual work is done. Only the wait for the UI is bounded.
+function deliver(id: string, options: DeliveryOptions = {}): Promise<Delivery> {
+  const running = inFlight.get(id);
+  if (running) return running;
+  let timeoutWrite: Promise<void> | undefined;
+  let timer!: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<Delivery>(resolve => {
+    timer = setTimeout(() => {
+      const error = 'No answer from the server after 45 s';
+      timeoutWrite = recordIssue(id, new Error(error), true);
+      void timeoutWrite.catch(() => {}).then(() => resolve({ synced: false, error }));
+    }, BACKEND_STOP_DEADLINE_MS);
+  });
+  const work = (async (): Promise<Delivery> => {
+    let step = 'create session';
+    try {
+      const s = await offlineStorage.getSession(id);
+      if (!s || s.status === 'synced' || s.status === 'mock_synced') return { synced: !!s };
+      if ((!options.stopping && activeId() === id) || s.metadata.audio_write_failed || s.metadata.audio_missing) {
+        return { synced: false };
+      }
+      const missing = (await offlineStorage.getChunksMeta(id)).some(needsUpload);
+      if (s.knowledge_session_id && !options.manual && !canRetry(s)) {
+        return { synced: !!options.ended && !missing && await _applySynced(id, options.ended) };
+      }
+      const session = await prepareDelivery(s, missing);
+      step = 'upload audio';
+      await sendMissing(session);
+      if (!options.ended) {
+        step = 'stop session';
+        update(st => st.currentSession?.local_session_id === id && st.state === 'stopping'
+          ? { ...st, savingStep: 'finalizing' } : st);
+        if (!get(recorderStore).isOnline) throw new Error('Offline');
+        await _stopSessionBackend(session, session.knowledge_session_id!, 'stream');
+      }
+      clearTimeout(timer);
+      await timeoutWrite;
+      if (!await _applySynced(id, options.ended)) throw new Error('Incomplete audio');
+      return { synced: true };
+    } catch (error) {
+      clearTimeout(timer);
+      await timeoutWrite;
+      await recordIssue(id, error);
+      if (step === 'stop session' && error instanceof Error) {
+        update(st => st.currentSession?.local_session_id === id
+          ? { ...st, errorMessage: 'Backend stop failed: ' + error.message } : st);
+      }
+      return { synced: false, error: 'Sync failed at "' + step + '": ' + (error instanceof Error ? error.message : String(error)) };
+    }
+  })().finally(() => { clearTimeout(timer); inFlight.delete(id); });
+  const bounded = Promise.race([work, deadline]);
+  inFlight.set(id, bounded);
+  return bounded;
+}
 
 const _lastReconcileAt = new Map<string, number>();
 let _reconciling: Promise<number> | null = null;
 
-async function _reconcileSessions(sessions: LocalKnowledgeSession[], skipId?: string): Promise<Set<string>> {
-  const done = new Set<string>();
+async function _reconcileSessions(sessions: LocalKnowledgeSession[], attempted = new Set<string>()): Promise<number> {
+  let changed = 0;
   const now = Date.now();
-  const candidates = sessions
-    .filter((s) => s.status === 'stopped_local' && !!s.knowledge_session_id
-      && s.local_session_id !== skipId
-      && !_stopsInFlight.has(s.local_session_id)
-      && now - (_lastReconcileAt.get(s.local_session_id) ?? -Infinity) >= RECONCILE_MIN_INTERVAL_MS)
-    .slice(0, RECONCILE_MAX_SESSIONS);                                  // getAllSessions() is newest-first
+  const candidates = sessions.filter(s => s.status === 'stopped_local' && s.knowledge_session_id
+    && !s.metadata.audio_missing && !s.metadata.audio_write_failed
+    && s.local_session_id !== activeId() && !inFlight.has(s.local_session_id)
+    && now - (_lastReconcileAt.get(s.local_session_id) ?? -Infinity) >= RECONCILE_MIN_INTERVAL_MS)
+    .slice(0, RECONCILE_MAX_SESSIONS);
 
   let next = 0;
   const worker = async () => {
     while (next < candidates.length) {
       const session = candidates[next++];
-      _lastReconcileAt.set(session.local_session_id, Date.now());        // errors count too: no hammering
+      const id = session.local_session_id;
+      _lastReconcileAt.set(id, Date.now());
       try {
         const server = await getKnowledgeSessionServerState(session.knowledge_session_id!);
         if (!isEndedOnServer(server)) continue;
-        const applied = await _applySynced(
-          session.local_session_id,
-          { reconciled: { at: new Date().toISOString(), server_status: server.status, server_ended_at: server.ended_at } },
-          'stopped_local',
-          server.ended_at,
-        );
-        if (applied) done.add(session.local_session_id);
-      } catch { /* unknown to the server, signed out, offline…: leave the record as it is */ }
+        attempted.add(id);
+        if ((await deliver(id, { ended: server })).synced) changed++;
+      } catch { /* Retry on the next sweep. */ }
     }
   };
   await Promise.all(Array.from({ length: Math.min(RECONCILE_CONCURRENCY, candidates.length) }, worker));
-  return done;
+  return changed;
 }
 
-/** Retry every session whose stop was not confirmed. Safe to call often: skips what is already in flight. */
-async function _retryPendingStops(skipId?: string, known?: LocalKnowledgeSession[]): Promise<void> {
-  if (_retryingStops) return;
-  _retryingStops = true;
-  try {
-    for (const session of known ?? await offlineStorage.getAllSessions()) {
-      if (!_isStopPending(session) || session.local_session_id === skipId || _stopsInFlight.has(session.local_session_id)) continue;
-      const outcome = await _attemptBackendStop(session, session.knowledge_session_id!, 'stream');
-      if (outcome.type === 'confirmed') await _markStopConfirmed(session.local_session_id);
-      else if (outcome.type === 'failed') await _recordStopIssue(session.local_session_id, _issueFromError(outcome.error, 0));
-      else { outcome.late(); await _recordStopIssue(session.local_session_id, { kind: 'timeout', message: `No answer from the server after ${BACKEND_STOP_DEADLINE_MS / 1000} s`, status: null, at: new Date().toISOString(), attempts: 0 }); }
-    }
-  } finally {
-    _retryingStops = false;
-  }
-}
-
-/** While the app stays open: retry at 20 s, 1 min, 3 min, 5 min. Later retries come from reconnection, foreground and launch. */
-function _scheduleStopRetry(attempt = 0): void {
-  if (_stopRetryTimer || attempt >= STOP_RETRY_DELAYS_MS.length) return;
-  _stopRetryTimer = setTimeout(async () => {
-    _stopRetryTimer = null;
-    try {
-      if (isAuthenticated() && get(recorderStore).isOnline) { await recorderStore.reconcileWithServer(); await _retryPendingStops(); }
-      const stillPending = (await offlineStorage.getAllSessions()).some(_isStopPending);
-      if (stillPending) _scheduleStopRetry(attempt + 1);
-    } catch { /* the next trigger will try again */ }
-  }, STOP_RETRY_DELAYS_MS[attempt]);
-}
-
-// ── Stop helper ──────────────────────────────────────────────
-// Shared final step for both recording paths.
-
-async function _finalizeStop(
-  session: LocalKnowledgeSession,
-  finalMs: number
-): Promise<void> {
+async function _finalizeStop(session: LocalKnowledgeSession, finalMs: number): Promise<void> {
   const { syncMode, isOnline } = get(recorderStore);
-  const ksId = session.metadata.audio_write_failed ? null : session.knowledge_session_id;
-
-  // Local mode: flush any pending chunk uploads before POST /stop
-  if (ksId && isOnline && syncMode !== 'local') {
-    update((s) => ({ ...s, savingStep: 'uploading' }));
-    await _flushUploads(session);
-  }
-
-  let backendStopped = false;
-  let stopIssue: BackendStopIssue | null = null;
-  let stopOutcome: StopOutcome | null = null;
-
-  if (ksId && isOnline && syncMode !== 'local') {
-    update((s) => ({ ...s, savingStep: 'finalizing' }));
-    const outcome = stopOutcome = await _attemptBackendStop(session, ksId, syncMode);
-    if (outcome.type === 'confirmed') {
-      backendStopped = true;
-    } else if (outcome.type === 'failed') {
-      stopIssue = _issueFromError(outcome.error, 1);
-      update((s) => ({ ...s, errorMessage: `Backend stop failed: ${stopIssue!.message}` }));
-    } else {
-      stopIssue = { kind: 'timeout', message: `No answer from the server after ${BACKEND_STOP_DEADLINE_MS / 1000} s`, status: null, at: new Date().toISOString(), attempts: 1 };
-    }
-  } else if (ksId && syncMode !== 'local') {
-    stopIssue = { kind: 'offline', message: 'Offline at the end of the recording', status: null, at: new Date().toISOString(), attempts: 0 };
-  }
-
-  const finalStatus = backendStopped ? 'synced' : 'stopped_local';
-
-  const { backend_stop_issue: _prev, ...baseMetadata } = session.metadata;
-  const updatedSession: LocalKnowledgeSession = {
-    ...session,
-    status:      finalStatus,
-    ended_at:    new Date().toISOString(),
-    duration_ms: finalMs,
-    metadata: {
-      ...baseMetadata,
-      backend_stopped: backendStopped,
-      // A reason is only kept while the stop is unconfirmed; the end screen warns and a retry is scheduled.
-      backend_stop_pending: stopIssue !== null,
-      ...(stopIssue ? { backend_stop_issue: stopIssue } : {}),
-    },
+  const id = session.local_session_id;
+  const pending = !!session.knowledge_session_id && syncMode !== 'local' && !session.metadata.audio_write_failed;
+  const stopped: LocalKnowledgeSession = {
+    ...session, status: 'stopped_local', ended_at: new Date().toISOString(), duration_ms: finalMs,
+    metadata: { ...session.metadata, backend_stopped: false, backend_stop_pending: pending },
   };
-  await offlineStorage.saveSession(updatedSession);
-  if (stopOutcome?.type === 'deadline') stopOutcome.late();   // only now: a late success must not be overwritten by the save above
-  if (stopIssue) _scheduleStopRetry();
-
-  if (get(recorderStore).currentSession?.local_session_id !== session.local_session_id) return;
-  // Reflect the real outcome in the UI state: 'synced' when the backend
-  // confirmed stop via POST /stop, 'stopped_local' when it failed or was
-  // skipped. This drives the "✓ Synced" badge in UploadQueueStatus and
-  // the synced post-actions block in RecorderMiniK7.
-  update((s) => ({
-    ...s,
-    state:            finalStatus as import('./types').RecorderState,
-    liveStreamState:  'idle',
-    currentSession:   updatedSession,
-    elapsedMs:        finalMs,
-    micLevel:         0,
-    savingStep:       null,
-  }));
+  // Persist the finished local recording before the first network call, even when online.
+  await offlineStorage.saveSession(stopped);
+  if (!pending) { showSession(stopped); return; }
+  if (!isOnline) { await recordIssue(id, new Error('Offline')); return; }
+  update(s => s.currentSession?.local_session_id === id ? { ...s, savingStep: 'uploading' } : s);
+  await deliver(id, { stopping: true });
 }
 
 // ── Public store API ─────────────────────────────────────────
@@ -715,6 +590,8 @@ export const recorderStore = {
   // ── Init ──────────────────────────────────────────────────
 
   init() {
+    if (initialized) return;
+    initialized = true;
     chunkQueue.init(mockRecorderApi);
     void attachmentsQueueCall((q) => q.start());
 
@@ -757,7 +634,7 @@ export const recorderStore = {
 
     if (typeof window !== 'undefined') {
       authStore.subscribe((user) => {
-        update((s) => ({ ...s, syncMode: user ? 'stream' : 'local' }));
+        if (!activeId() && get(recorderStore).state !== 'ready') update((s) => ({ ...s, syncMode: user ? 'stream' : 'local' }));
         // Covers both "just signed in" and the initial call every Svelte
         // store subscription fires immediately with the current value — so
         // an already-authenticated, already-online launch sweeps once here
@@ -1432,196 +1309,41 @@ export const recorderStore = {
     await _finalizeStop(latest, finalMs);
   },
 
-  async mockUpload(sessionId?: string): Promise<void> {
-    const { currentSession } = get(recorderStore);
-    const targetId = sessionId ?? currentSession?.local_session_id;
-    if (!targetId) return;
-
-    transition('mock_uploading');
-
-    const session = await offlineStorage.getSession(targetId);
-    if (!session) { transition('stopped_local'); return; }
-
-    // Resume a previous, partially completed flush (backend session + device already
-    // exist): skip creation and already-uploaded chunks, and only finish what is left
-    // (typically POST /stop that timed out although the server completed it).
-    const resumable = !!(session.knowledge_session_id && session.device_id && session.metadata?.recorded_offline);
-
-    let step = 'create session';
-    try {
-      const knowledge_intent = session.session_type === 'expert_interview'
-        ? 'collect_knowledge' as const
-        : 'personal_note' as const;
-
-      // Offline flush — create session + Room atomically via startNow (recording state implied).
-      // Do NOT call startKnowledgeSession() after this — startNow already sets status=recording.
-      const created = resumable
-        ? { id: session.knowledge_session_id!, room_id: session.room_id ?? null }
-        : await startNowKnowledgeSession({
-        title: session.title,
-        session_type: (session.session_type === 'free_recording' ? 'voice_note' : session.session_type) as import('./knowledgeSessionApi').KnowledgeSessionType,
-        subject: session.subject || null,
-        agenda: session.agenda || null,
-        location_label: session.location_label,
-        participants: toParticipantPayload(session.participants),
-        knowledge_intent,
-        target_type: 'inbox',
-        thread_id: session.thread_id ?? null,
-        request_id: session.local_session_id,  // idempotency key: retrying a failed sync must not duplicate
-        metadata_json: {
-          ...session.metadata,
-          capture_routing: {
-            knowledge_intent,
-            target_type: 'inbox',
-            target_corpus_id: null,
-            thread_id: session.thread_id ?? null,
-          },
-          sync_surface: 'offline_flush',
-        },
-      });
-
-      step = 'register device';
-      const device = resumable
-        ? { id: session.device_id! }
-        : await registerKnowledgeSessionDevice(created.id, buildDevicePayload());
-
-      const withBackendContext: LocalKnowledgeSession = {
-        ...session,
-        knowledge_session_id: created.id,
-        room_id: created.room_id ?? null,
-        device_id: device.id,
-        mode: 'online',
-      };
-      await offlineStorage.saveSession(withBackendContext);
-      if (!resumable) await attachRelatedThreads(created.id, session.related_thread_ids);
-      // The backend session now exists: attachments added while "local only" can leave
-      // with their real session id, in parallel with the audio chunks below.
-      void attachmentsQueueCall((q) => q.kick());
-
-      const chunks = await offlineStorage.getChunksMeta(targetId);
-      const now    = new Date().toISOString();
-
-      for (const chunk of chunks) {
-        // Skip backup_only chunks — audio already sent via WebSocket, not for /audio-chunks.
-        if (chunk.status === 'backup_only' || chunk.status === 'uploaded') continue;
-
-        step = `upload chunk ${chunk.chunk_index}`;
-        const blob = await offlineStorage.getChunkBlob(chunk.local_chunk_id);
-        if (blob) {
-          await uploadAudioChunk({
-            knowledge_session_id: created.id,
-            device_id: device.id,
-            local_session_id: chunk.local_session_id,
-            chunk_index: chunk.chunk_index,
-            start_ms: chunk.start_ms,
-            end_ms: chunk.end_ms,
-            mime_type: chunk.mime_type,
-            size_bytes: chunk.size_bytes,
-            blob,
-          });
-        }
-        await offlineStorage.updateChunkStatus(chunk.local_chunk_id, 'uploaded', now);
-      }
-
-      step = 'stop session';
-      // device-level stop (not the deprecated meeting-level /stop): a plain status
-      // write that queues finalization in the background instead of awaiting the
-      // whole pipeline inline, so it no longer blocks on transcription/staff-agent/
-      // minutes-doc generation. Retry + 409-tolerance: _stopWithRetry() above.
-      await _stopWithRetry(() => stopRecordingDevice(created.id, device.id));
-
-      const syncedSession: LocalKnowledgeSession = {
-        ...withBackendContext,
-        status:            'synced',
-        remote_session_id: created.id,
-        mode:              'online',
-        metadata:          { ...withBackendContext.metadata, backend_stopped: true },
-      };
-      await offlineStorage.saveSession(syncedSession);
-
-      update((s) => ({
-        ...s,
-        state:          'synced',
-        currentSession: syncedSession,
-        chunks:         s.chunks.map((c) =>
-          c.local_session_id === targetId
-            ? { ...c, status: 'uploaded', uploaded_at: now }
-            : c
-        ),
-      }));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(`Sync failed at "${step}": ${msg}`);
+  async mockUpload(sessionId?: string): Promise<boolean> {
+    const id = sessionId ?? get(recorderStore).currentSession?.local_session_id;
+    if (!id || id === activeId()) return false;
+    const displayed = get(recorderStore).currentSession;
+    if (displayed?.local_session_id === id) transition('mock_uploading');
+    const result = await deliver(id, { manual: true });
+    if (!get(recorderStore).currentSession) {
+      if (result.synced) transition('synced', { currentSession: await offlineStorage.getSession(id) ?? null });
+      else if (result.error) setError(result.error);
     }
+    return result.synced;
   },
 
-  /**
-   * Sweep local sessions and sync whatever is pending, with no user action —
-   * triggered on backend access recovery (network back online, app foreground
-   * resume, sign-in just completed). Local-first recording must keep working
-   * with no account at all; this exists for the ADDITIONAL case of a
-   * signed-in user whose sessions queued up while offline. Never runs for an
-   * anonymous user (no account == nothing to sync to, by design) and never
-   * runs with no network.
-   *
-   * Sequential, one session at a time — mockUpload() already is (register
-   * device, upload chunks, stop), and the backend-DB-pool-saturation history
-   * in this file's recent commits is reason enough not to fire several of
-   * those concurrently just because more than one session is pending.
-   *
-   * The session currently open for live recording is deliberately excluded,
-   * even if its status happens to be one mockUpload() would otherwise accept
-   * (e.g. 'paused') — this sweeps sessions sitting idle in storage, never one
-   * actively being captured right now.
-   */
-  /**
-   * Ask the server about 'stopped_local' records it may already have ended and mark those synced (no audio is
-   * re-sent). Triggered at launch, on foreground / reconnection (via autoSyncPending) and when Sessions opens.
-   * Resolves to how many records changed. Single-flight; a no-op when signed out or offline.
-   */
   reconcileWithServer(): Promise<number> {
     if (_reconciling) return _reconciling;
     if (!isAuthenticated() || !get(recorderStore).isOnline) return Promise.resolve(0);
-    _reconciling = (async () => {
-      try {
-        const { currentSession, state } = get(recorderStore);
-        const liveStates = new Set<RecorderState>(['creating_local_session', 'recording_offline', 'paused', 'stopping', 'mock_uploading']);
-        const activeId = liveStates.has(state) ? currentSession?.local_session_id : undefined;
-        return (await _reconcileSessions(await offlineStorage.getAllSessions(), activeId)).size;
-      } finally {
-        _reconciling = null;
-      }
-    })();
+    _reconciling = offlineStorage.getAllSessions().then(all => _reconcileSessions(all))
+      .finally(() => { _reconciling = null; });
     return _reconciling;
   },
 
   async autoSyncPending(): Promise<void> {
-    if (_autoSyncing) return;
-    if (!isAuthenticated()) return;
-    if (!get(recorderStore).isOnline) return;
-
+    if (_autoSyncing || !isAuthenticated() || !get(recorderStore).isOnline) return;
     _autoSyncing = true;
     try {
-      const { currentSession, state } = get(recorderStore);
-      const liveStates = new Set<RecorderState>([
-        'creating_local_session', 'recording_offline', 'paused', 'stopping', 'mock_uploading',
-      ]);
-      const activeId = liveStates.has(state) ? currentSession?.local_session_id : undefined;
-
       const all = await offlineStorage.getAllSessions();
-
-      // First ask the server: a record it already ended must not be retried or re-sent (no duplicate).
-      const reconciled = await _reconcileSessions(all, activeId);
-      const sessions = all.filter((s) => !reconciled.has(s.local_session_id));
-
-      // Stops the server never confirmed (isSessionSyncable() deliberately skips these: they already have a backend session).
-      await _retryPendingStops(activeId, sessions);
-
-      for (const session of sessions) {
-        if (session.local_session_id === activeId) continue;
-        const { chunkCount } = await offlineStorage.getSessionStats(session.local_session_id);
-        if (!isSessionSyncable(session, chunkCount)) continue;
-        await this.mockUpload(session.local_session_id);
+      const attempted = new Set<string>();
+      await _reconcileSessions(all, attempted);
+      for (const s of all) {
+        const id = s.local_session_id;
+        if (id === activeId() || attempted.has(id) || inFlight.has(id)) continue;
+        if (s.knowledge_session_id) {
+          if (!canRetry(s)) continue;
+        } else if (!isSessionSyncable(s, (await offlineStorage.getSessionStats(id)).chunkCount)) continue;
+        await deliver(id);
       }
     } finally {
       _autoSyncing = false;

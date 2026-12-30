@@ -104,7 +104,9 @@ describe('stopRecording() — savingStep progression', () => {
   it('passes through uploading then finalizing before landing on null', async () => {
     const store = await loadStore();
     const { offlineStorage } = await import('./offlineStorage');
-    (offlineStorage.getSession as ReturnType<typeof vi.fn>).mockResolvedValue(makeReadySession());
+    let stored = makeReadySession();
+    vi.mocked(offlineStorage.getSession).mockImplementation(async () => structuredClone(stored));
+    vi.mocked(offlineStorage.saveSession).mockImplementation(async s => { stored = structuredClone(s); });
     await store.loadSession('local-1');
 
     // 'local' so startRecording() takes the NativeAudioRecorder path, not the
@@ -135,7 +137,9 @@ describe('stopRecording() — savingStep progression', () => {
   it('stays null throughout in local-only sync mode — no backend call, nothing to report', async () => {
     const store = await loadStore();
     const { offlineStorage } = await import('./offlineStorage');
-    (offlineStorage.getSession as ReturnType<typeof vi.fn>).mockResolvedValue(makeReadySession());
+    let stored = makeReadySession();
+    vi.mocked(offlineStorage.getSession).mockImplementation(async () => structuredClone(stored));
+    vi.mocked(offlineStorage.saveSession).mockImplementation(async s => { stored = structuredClone(s); });
     await store.loadSession('local-1');
 
     store.setSyncMode('local');

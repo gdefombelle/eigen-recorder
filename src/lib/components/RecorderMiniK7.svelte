@@ -3,13 +3,13 @@
   import { onMount, onDestroy } from 'svelte';
   import { goto } from '$app/navigation';
   import { acquireWakeLock, releaseWakeLock, reacquireIfNeeded } from '$lib/utils/wakeLock';
-  import { recorderStore } from '$lib/recorder/recorderStore';
+  import { recorderStore, isSessionSyncable } from '$lib/recorder/recorderStore';
   import RecordingTimer from './RecordingTimer.svelte';
   import MicLevelMeter from './MicLevelMeter.svelte';
   import RecorderControls from './RecorderControls.svelte';
   import UploadQueueStatus from './UploadQueueStatus.svelte';
   import OfflineBanner from './OfflineBanner.svelte';
-  import { SESSION_TYPE_LABELS } from '$lib/recorder/types';
+  import { needsUpload, SESSION_TYPE_LABELS } from '$lib/recorder/types';
   import { isSafariLimited, getSupportedMimeType } from '$lib/recorder/audioRecorder';
   import ShareAudioButton from './ShareAudioButton.svelte';
   import { authStore, isAuthenticated } from '$lib/auth/auth';
@@ -54,7 +54,10 @@
   // reactive subscription, so the gate never unlocked after a silent refresh.
   let authed    = $derived($authStore !== null);
   let syncMode  = $derived(store.syncMode);
-  let isStreaming = $derived(isRecording && syncMode === 'stream');
+  let hasFileAudio = $derived(store.chunks.some(c => c.status !== 'backup_only'));
+  let isStreaming = $derived(isRecording && syncMode === 'stream' && store.liveStreamState !== 'idle');
+  let missingCount = $derived(store.chunks.filter(needsUpload).length);
+  let canSend = $derived(session && isSessionSyncable(session, store.chunks.length, missingCount));
   let liveState = $derived(store.liveStreamState);
 
   let loadError = $state('');
@@ -442,7 +445,7 @@
       {/if}
 
       <!-- Live stream indicator — during recording in stream mode, and post-stop summary -->
-      {#if isStreaming || (isStopped && syncMode === 'stream')}
+      {#if isStreaming || (isStopped && syncMode === 'stream' && !hasFileAudio)}
         <StreamingIndicator
           liveStreamState={liveState}
           framesStreamed={store.framesStreamed}
@@ -538,11 +541,13 @@
         <div class="post-actions animate-fade-in">
           {#if session?.metadata.audio_write_failed}
             <div class="stop-warning" role="alert">{trRec.audioWriteFailed}</div>
+          {:else if session?.metadata.audio_missing}
+            <div class="stop-warning" role="alert">{trRec.audioMissing}</div>
           {:else if stopPending}
             <div class="stop-warning" role="status">
               <span aria-hidden="true">⚠</span>
               <div>
-                <strong>{trRec.finalizeUnconfirmed}</strong>
+                <strong>{missingCount ? trRec.audioPending : trRec.finalizeUnconfirmed}</strong>
                 {#if stopIssue}<small>{trRec.finalizeIssue(stopIssue.kind, stopIssue.message, stopIssue.attempts)}</small>{/if}
               </div>
             </div>
@@ -555,13 +560,10 @@
             </button>
           {/if}
 
-          <!-- Show sync button only if NOT streamed during recording -->
-          {#if session?.metadata.audio_write_failed}
-            <!-- Partial local capture: keep sharing available, never claim a complete sync. -->
-          {:else if syncMode === 'local' || !session?.knowledge_session_id}
+          {#if canSend}
             {#if authed}
               <button class="btn btn-ghost btn-full" onclick={handleMockUpload} disabled={isUploading}>
-                {isUploading ? '⏳ Syncing…' : '◈ Sync to EigenVertex'}
+                {isUploading ? trRec.sendingAudio : trRec.sendAudio}
               </button>
             {:else}
               <button class="signin-sync-btn btn-full" onclick={() => goto(`/auth?next=/recorder/session/${localSessionId}`)}>
@@ -569,7 +571,7 @@
               </button>
               <p class="signin-sync-hint">{t().auth.signInHint}</p>
             {/if}
-          {:else}
+          {:else if !hasFileAudio && !session?.metadata.audio_write_failed && syncMode === 'stream'}
             <!-- Was live-streamed via PCM WebSocket -->
             <div class="stream-done" class:stream-failed={liveState === 'failed'}>
               <span class="stream-done-icon">◈</span>
