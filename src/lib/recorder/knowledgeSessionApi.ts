@@ -42,10 +42,7 @@ export function toParticipantPayload(names: string[]): ParticipantPayload[] | un
 //   • session.status === 'recording' — do NOT call POST /start again
 //   • room.id is the canonical Room — persist it, never fabricate it locally
 //
-// request_id: client-generated idempotency key. Include on every call so that
-// a retry after network loss doesn't create a second session. The backend may
-// not yet honor this field — if it doesn't, the client must use GET /recordable
-// to search for the session before retrying.
+// Retries of a replacement use the Idempotency-Key header. request_id is not that key.
 
 export interface StartNowPayload {
   title?:              string | null;
@@ -65,7 +62,7 @@ export interface StartNowPayload {
   geo_lng?:            number | null;
   participants?:       ParticipantPayload[];
   metadata_json?:      Record<string, unknown>;
-  request_id?:         string;  // idempotency key — send always; backend may not honor yet
+  request_id?:         string;
 }
 
 /**
@@ -93,10 +90,12 @@ interface StartNowWireResponse {
 }
 
 export async function startNowKnowledgeSession(
-  payload: StartNowPayload
+  payload: StartNowPayload,
+  idempotencyKey?: string,
 ): Promise<StartNowResponse> {
   const response = await request<StartNowWireResponse>('/knowledge-sessions/start-now', {
     method: 'POST',
+    ...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {}),
     body: JSON.stringify(payload),
   });
 
@@ -474,13 +473,14 @@ export async function getLiveState(sessionId: string): Promise<LiveStateResponse
  * record the app still shows as "Local" when the server has already ended it.
  */
 export interface KnowledgeSessionServerState {
+  cancel_reason?: string | null;
   status:   string;
   ended_at: string | null;
 }
 
 export async function getKnowledgeSessionServerState(sessionId: string): Promise<KnowledgeSessionServerState> {
-  const res = await request<{ status?: string; ended_at?: string | null }>(`/knowledge-sessions/${encodeURIComponent(sessionId)}`);
-  return { status: res.status ?? '', ended_at: res.ended_at ?? null };
+  const res = await request<Partial<KnowledgeSessionServerState>>(`/knowledge-sessions/${encodeURIComponent(sessionId)}`);
+  return { status: res.status ?? '', ended_at: res.ended_at ?? null, cancel_reason: res.cancel_reason };
 }
 
 /**

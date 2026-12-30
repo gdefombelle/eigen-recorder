@@ -139,6 +139,21 @@ export const offlineStorage = {
     await withDb((db) => db.put('sessions', session));
   },
 
+  // Publish the new destination and invalidate the old acknowledgements atomically.
+  async saveReplacement(session: LocalKnowledgeSession): Promise<void> {
+    await withDb(async db => {
+      const tx = db.transaction(['sessions', 'chunks_meta'], 'readwrite');
+      const meta = tx.objectStore('chunks_meta');
+      const chunks = await meta.index('by-session').getAll(session.local_session_id);
+      await Promise.all([
+        tx.objectStore('sessions').put(session),
+        ...chunks.filter(c => c.status !== 'backup_only')
+          .map(c => meta.put({ ...c, status: 'saved', uploaded_at: null })),
+        tx.done,
+      ]);
+    });
+  },
+
   async getSession(id: string): Promise<LocalKnowledgeSession | undefined> {
     return withDb((db) => db.get('sessions', id));
   },

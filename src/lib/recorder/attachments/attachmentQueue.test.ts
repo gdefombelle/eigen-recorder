@@ -199,6 +199,60 @@ describe('cancelled session', () => {
     expect(env.api.uploadAttempts).toBe(attempts);
   });
 
+  it('requeues only unsent files after replacement, even offline, and keeps their original ids', async () => {
+    env.sessions.set('local-1', 'old');
+    const q = env.newQueue();
+    const sent = await q.add(photo('sent'));
+    await q.whenIdle();
+    env.api.setSessionState('old', 'cancelled');
+    const late = await q.add(photo('late'));
+    const doc = await q.add({ ...photo('doc'), kind: 'document' });
+    await q.whenIdle();
+    expect((await env.storage.getAttachment(late.local_attachment_id))?.state).toBe('abandoned');
+    env.online.v = false;
+    await q.remove(sent.local_attachment_id);
+    env.sessions.set('local-1', 'new');
+    await q.requeueForReplacement('local-1');
+    expect((await env.storage.getAttachment(late.local_attachment_id))?.state).toBe('queued');
+    expect((await env.storage.getAttachment(sent.local_attachment_id))?.pending_delete).toBe(true);
+    env.online.v = true;
+    const restarted = env.newQueue();
+    await restarted.start();
+    await restarted.whenIdle();
+    expect((await env.api.list('new')).map(a => a.client_attachment_id).sort())
+      .toEqual([late.local_attachment_id, doc.local_attachment_id].sort());
+  });
+
+  it.each(['open', 'cancelled'] as const)('settles an upload to the old %s session before requeuing', async status => {
+    env.sessions.set('local-1', 'old');
+    env.api.setSessionState('old', status);
+    const q = env.newQueue();
+    const events: AttachmentQueueEvent[] = [];
+    q.subscribe(e => events.push(e));
+    const upload = env.api.upload.bind(env.api);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const inFlight = new Promise<void>(resolve => { started = resolve; });
+    vi.spyOn(env.api, 'upload').mockImplementationOnce(async (input, opts) => {
+      started();
+      await gate;
+      return upload(input, opts);
+    });
+
+    const a = await q.add(photo());
+    await inFlight;
+    env.sessions.set('local-1', 'new');
+    const done = q.requeueForReplacement('local-1');
+    release();
+    await done;
+
+    expect(await env.api.list('old')).toHaveLength(status === 'open' ? 1 : 0);
+    expect(await env.api.list('new')).toHaveLength(status === 'open' ? 0 : 1);
+    expect((await env.storage.getAttachment(a.local_attachment_id))?.state).toBe('uploaded');
+    expect(events.some(e => e.type === 'session_cancelled')).toBe(false);
+  });
+
   it('a CLOSED session still receives the queued items', async () => {
     env.online.v = false;
     env.sessions.set('local-1', 'srv-1');

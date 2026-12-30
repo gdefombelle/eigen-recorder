@@ -94,6 +94,7 @@ export function createAttachmentQueue(deps: QueueDeps) {
   const { storage } = deps;
   const listeners = new Set<(e: AttachmentQueueEvent) => void>();
   const inflight = new Map<string, AbortController>();
+  const replacements = new Set<string>();
   let running: Promise<void> | null = null;
   let rerun = false;
   let timer: unknown = null;
@@ -222,8 +223,11 @@ export function createAttachmentQueue(deps: QueueDeps) {
       const c = classifyAttachmentError(e);
       if (c.kind === 'aborted') await patch(id, { state: 'queued' });
       else if (c.kind === 'transient') await patch(id, { state: 'queued', ...backoffPatch(att, c) });
-      else if (c.kind === 'session_cancelled') await abandonSession(att.local_session_id);
-      else await patch(id, { state: 'failed', last_error: failure(c) });
+      else if (c.kind === 'session_cancelled') {
+        // A late rejection from the old session must not abandon the new one's queue.
+        if (remote === (await deps.getRemoteSessionId(att.local_session_id))) await abandonSession(att.local_session_id);
+        else await patch(id, { state: 'queued' });
+      } else await patch(id, { state: 'failed', last_error: failure(c) });
     } finally {
       inflight.delete(id);
     }
@@ -246,6 +250,14 @@ export function createAttachmentQueue(deps: QueueDeps) {
   }
 
   async function pass(): Promise<void> {
+    // Serialized with uploads: complete the old pass before deciding which files were never sent.
+    for (const localSessionId of replacements) {
+      for (const a of await storage.getAttachmentsBySession(localSessionId)) {
+        if (a.pending_delete || a.server_attachment_id || a.state === 'uploaded') continue;
+        await patch(a.local_attachment_id, { state: 'queued', attempts: 0, next_attempt_at: null, last_error: null });
+      }
+      replacements.delete(localSessionId);
+    }
     for (const row of await storage.getAllAttachments()) {
       if (!deps.isOnline()) return;
       const att = await storage.getAttachment(row.local_attachment_id);
@@ -391,6 +403,12 @@ export function createAttachmentQueue(deps: QueueDeps) {
         else if (a.state === 'queued' && a.next_attempt_at !== null) await patch(a.local_attachment_id, { next_attempt_at: null });
       }
       await kick();
+    },
+
+    /** The replacement's remote id is already persisted. Keep each file and its original client UUID. */
+    requeueForReplacement(localSessionId: string): Promise<void> {
+      replacements.add(localSessionId);
+      return kick();
     },
 
     /** Pull server-side statuses (processing → ready/failed) for a record's attachments. Best effort. */

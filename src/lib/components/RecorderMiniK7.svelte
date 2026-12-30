@@ -543,6 +543,8 @@
             <div class="stop-warning" role="alert">{trRec.audioWriteFailed}</div>
           {:else if session?.metadata.audio_missing}
             <div class="stop-warning" role="alert">{trRec.audioMissing}</div>
+          {:else if session?.metadata.replacement_reason}
+            <div class="stop-warning" role="alert">{trRec.replacementReason(session.metadata.replacement_reason)}</div>
           {:else if stopPending}
             <div class="stop-warning" role="status">
               <span aria-hidden="true">⚠</span>

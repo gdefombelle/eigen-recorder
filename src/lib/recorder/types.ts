@@ -158,6 +158,10 @@ export type RecorderState =
   | 'error';
 
 export interface SessionMetadata {
+  replacement_required?: boolean;
+  replacement_reason?: 'cancelled' | 'partial' | 'closed' | 'forbidden' | 'not_found' | 'refused';
+  replacement_payload?: string;
+  replaced_session_id?: string;
   audio_missing?: boolean;
   audio_write_failed?: boolean;
   external_visit?:   VisitReference & { source: 'pytune' };

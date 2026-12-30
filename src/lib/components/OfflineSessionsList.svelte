@@ -443,6 +443,8 @@
             <small>{trRec.audioWriteFailed}</small>
           {:else if session.metadata.audio_missing}
             <small>{trRec.audioMissing}</small>
+          {:else if session.metadata.replacement_reason}
+            <small>{trRec.replacementReason(session.metadata.replacement_reason)}</small>
           {:else if stats.missingCount && session.metadata.backend_stop_pending}
             <small>{trRec.audioPending}</small>
           {/if}

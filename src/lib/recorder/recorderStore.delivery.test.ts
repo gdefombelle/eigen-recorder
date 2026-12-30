@@ -9,6 +9,14 @@ const trace: (number | 'stop' | 'synced')[] = [];
 
 // Reads return fresh copies, including during retries and after a simulated restart.
 const storage = {
+  async saveReplacement(session: LocalKnowledgeSession) {
+    sessions.set(session.local_session_id, structuredClone(session));
+    for (const [id, chunk] of chunks) {
+      if (chunk.local_session_id === session.local_session_id && chunk.status !== 'backup_only') {
+        chunks.set(id, { ...chunk, status: 'saved', uploaded_at: null });
+      }
+    }
+  },
   async saveSession(session: LocalKnowledgeSession) {
     if (session.status === 'synced' && sessions.get(session.local_session_id)?.status !== 'synced') {
       trace.push('synced');
@@ -59,7 +67,7 @@ vi.mock('./knowledgeSessionApi', () => ({
     return stop(id, device);
   },
 }));
-vi.mock('./attachments/attachmentQueue', () => ({ attachmentQueue: { start: vi.fn(), kick } }));
+vi.mock('./attachments/attachmentQueue', () => ({ attachmentQueue: { start: vi.fn(), kick, requeueForReplacement } }));
 vi.mock('$lib/auth/auth', () => ({
   getUser: () => ({ token: 'test' }), isAuthenticated: () => true, authStore: { subscribe: vi.fn() },
 }));
@@ -305,5 +313,163 @@ describe('durable audio delivery', () => {
     expect(trace).toEqual(['stop', 'synced']);
     expect(storage.getChunkBlob).not.toHaveBeenCalled();
     expect(await statuses()).toEqual(['backup_only']);
+  });
+});
+
+const requeueForReplacement = vi.fn(async (_id: string) => {});
+const timedOut = { status: 'cancelled', cancel_reason: 'no_activity_timeout', ended_at: null };
+
+async function refusal(status: number, code: string) {
+  // The recorder and the test need the same ApiError class after vi.resetModules().
+  const { ApiError } = await import('$lib/auth/api');
+  return new ApiError(status, code, false, code);
+}
+
+async function rejectOldSession(status = 409, code = 'session_cancelled') {
+  server.mockResolvedValue(timedOut);
+  const error = await refusal(status, code);
+  upload.mockImplementation(async ({ knowledge_session_id }: { knowledge_session_id: string }) => {
+    if (knowledge_session_id === 'ks') throw error;
+  });
+}
+
+function replacementChunks() {
+  return upload.mock.calls.map(([data]) => data)
+    .filter(data => data.knowledge_session_id === 'new')
+    .map(data => data.chunk_index);
+}
+
+describe('replacement of a refused server session', () => {
+  it('confirms inactivity via GET, saves the new identity first and keeps the visit and Threads', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed();
+    const external_visit = { source: 'pytune', id: '01949746-d859-753b-a689-476e2758ea97', piano: 21 } as const;
+    const session = (await storage.getSession('local'))!;
+    await storage.saveSession({
+      ...session, location_label: 'Atelier', participants: ['Lou'], thread_id: 'main', related_thread_ids: ['other'],
+      metadata: { ...session.metadata, external_visit },
+    });
+    const error = await refusal(409, 'session_cancelled');
+    server.mockResolvedValue(timedOut);
+    const identities: (string | null | undefined)[] = [];
+    upload.mockImplementation(async ({ knowledge_session_id }: { knowledge_session_id: string }) => {
+      if (knowledge_session_id === 'ks') throw error;
+      identities.push((await storage.getSession('local'))?.knowledge_session_id);
+    });
+
+    await store.autoSyncPending();
+
+    expect(server).toHaveBeenCalledWith('ks');
+    expect(server.mock.invocationCallOrder[0]).toBeLessThan(create.mock.invocationCallOrder[0]);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Visit', session_type: 'field_visit', location_label: 'Atelier',
+      participants: [{ name: 'Lou' }], thread_id: 'main', metadata_json: expect.objectContaining({ external_visit }),
+    }), 'local:replace:ks');
+    expect(attach).toHaveBeenCalledWith('new', ['other']);
+    expect(requeueForReplacement).toHaveBeenCalledWith('local');
+    expect(identities).toEqual(['new', 'new', 'new']);
+    expect(replacementChunks()).toEqual([0, 1, 2]);
+    expect(stop).toHaveBeenCalledWith('new', 'new-dev');
+    const saved = (await storage.getSession('local'))!;
+    expect(saved).toMatchObject({
+      status: 'synced', knowledge_session_id: 'new', device_id: 'new-dev',
+      metadata: { external_visit, replaced_session_id: 'ks' },
+    });
+    const { visitDestination } = await import('../visits');
+    expect(visitDestination({ action: 'open', id: external_visit.id }, [saved]).path).toBe('/recorder/session/local');
+  });
+
+  it.each([
+    { kind: 'cancelled by a person', status: 409, code: 'session_cancelled', state: { ...timedOut, cancel_reason: 'user' } },
+    { kind: 'unconfirmed cancellation', status: 409, code: 'session_cancelled', state: { ...timedOut, status: 'recording' } },
+    { kind: 'closed', status: 409, code: 'session_closed' },
+    { kind: 'forbidden', status: 403, code: 'forbidden' },
+    { kind: 'not found', status: 404, code: 'not_found' },
+    { kind: 'partially uploaded', status: 409, code: 'session_cancelled', partial: true },
+  ])('requires a gesture for $kind, then sends all chunks to the new session', async row => {
+    const { recorderStore: store, isSessionSyncable } = await loadStore();
+    await seed(['partial' in row && row.partial ? 'uploaded' : 'saved', 'saved']);
+    await rejectOldSession(row.status, row.code);
+    server.mockResolvedValue('state' in row ? row.state : row.code === 'session_cancelled'
+      ? timedOut : { status: 'recording', ended_at: null });
+    await store.autoSyncPending();
+    const blocked = (await storage.getSession('local'))!;
+    expect(blocked).toMatchObject({
+      status: 'stopped_local', knowledge_session_id: 'ks',
+      metadata: { replacement_required: true, backend_stop_issue: expect.any(Object) },
+    });
+    expect(isSessionSyncable(blocked, 2)).toBe(true);
+    expect(blobs.size).toBe(2);
+    const attempts = upload.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(600_000);
+    await store.autoSyncPending();
+    expect(upload).toHaveBeenCalledTimes(attempts);
+    expect(stop).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+
+    await store.mockUpload('local');
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(replacementChunks()).toEqual([0, 1]);
+    expect(await statuses()).toEqual(['uploaded', 'uploaded']);
+    expect((await storage.getSession('local'))?.status).toBe('synced');
+  });
+
+  it('checks a 409 received during upload even when the previous GET said recording', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed(['saved']);
+    await rejectOldSession();
+    server.mockResolvedValueOnce({ status: 'recording', ended_at: null });
+    await store.autoSyncPending();
+    expect(server).toHaveBeenCalledTimes(2);
+    expect(upload.mock.invocationCallOrder[0]).toBeLessThan(server.mock.invocationCallOrder[1]);
+    expect(server.mock.invocationCallOrder[1]).toBeLessThan(create.mock.invocationCallOrder[0]);
+    expect(replacementChunks()).toEqual([0]);
+  });
+
+  it('never sends on a 404 preflight, even if a different server would accept the bytes', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed(['saved']);
+    server.mockRejectedValue(await refusal(404, 'not_found'));
+    await store.autoSyncPending();
+    await store.autoSyncPending();
+    expect(server).toHaveBeenCalledTimes(1);
+    expect(upload).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect((await storage.getSession('local'))?.metadata.replacement_reason).toBe('not_found');
+  });
+
+  it('does not trust session_cancelled when the GET returns 404', async () => {
+    const { recorderStore: store } = await loadStore();
+    await seed(['saved']);
+    await rejectOldSession();
+    server.mockResolvedValueOnce({ status: 'recording', ended_at: null }).mockRejectedValue(await refusal(404, 'not_found'));
+    await store.autoSyncPending();
+    expect(upload).toHaveBeenCalledOnce();
+    expect(create).not.toHaveBeenCalled();
+    expect((await storage.getSession('local'))?.metadata.replacement_required).toBe(true);
+    expect(await statuses()).toEqual(['saved']);
+  });
+
+  it.each(['lost response', 'active_room_conflict'])('retries with a stable key and identical body after %s', async reason => {
+    const { recorderStore: store } = await loadStore();
+    await seed(['saved']);
+    await rejectOldSession();
+    const error = reason === 'active_room_conflict' ? await refusal(409, reason) : new Error('lost response');
+    create.mockRejectedValueOnce(error);
+    await store.autoSyncPending();
+    expect(create).toHaveBeenCalledTimes(1);
+    const original = structuredClone(create.mock.calls[0]);
+    expect(original[1]).toBe('local:replace:ks');
+    expect((await storage.getSession('local'))?.metadata.replacement_required).not.toBe(true);
+    expect(replacementChunks()).toEqual([]);
+
+    const restart = await loadStore();
+    await rejectOldSession();
+    await restart.recorderStore.autoSyncPending();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1]).toStrictEqual(original);
+    expect(replacementChunks()).toEqual([0]);
+    expect((await storage.getSession('local'))?.status).toBe('synced');
   });
 });

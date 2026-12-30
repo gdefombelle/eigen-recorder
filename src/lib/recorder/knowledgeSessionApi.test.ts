@@ -24,6 +24,7 @@ vi.mock('./audioRecorder', () => ({ getSupportedMimeType: () => 'audio/webm' }))
 import { request } from '$lib/auth/api';
 import {
   startNowKnowledgeSession,
+  getKnowledgeSessionServerState,
   getKnowledgeSessionMinutes,
   updateKnowledgeSessionMinutes,
   listKnowledgeSessionArtifacts,
@@ -215,5 +216,15 @@ describe('createKnowledgeSessionArtifact', () => {
     const body = JSON.parse(mockRequest.mock.calls[0][1].body);
     expect(body.preferred_language).toBe('fr');
     expect(body.scope).toBe('session');
+  });
+});
+
+it('reads the cancellation reason and uses the replacement key in the HTTP header', async () => {
+  mockRequest.mockResolvedValueOnce({ status: 'cancelled', cancel_reason: 'no_activity_timeout' });
+  expect((await getKnowledgeSessionServerState('old')).cancel_reason).toBe('no_activity_timeout');
+  mockRequest.mockResolvedValueOnce(wireResponse());
+  await startNowKnowledgeSession({ request_id: 'local' }, 'local:replace:old');
+  expect(mockRequest).toHaveBeenLastCalledWith('/knowledge-sessions/start-now', {
+    method: 'POST', headers: { 'Idempotency-Key': 'local:replace:old' }, body: '{"request_id":"local"}',
   });
 });

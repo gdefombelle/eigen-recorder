@@ -34,6 +34,7 @@ import { generateLocalId, getBrowserName } from './utils';
 import { isNative } from '$lib/platform';
 import { getAudioEngine } from './audioEngine';
 import {
+  type StartNowPayload,
   startNowKnowledgeSession,
   syncKnowledgeSessionFromRecorder,
   registerKnowledgeSessionDevice,
@@ -234,18 +235,13 @@ async function handleChunk(
 export function isSessionSyncable(session: LocalKnowledgeSession, chunkCount: number, missingCount = chunkCount): boolean {
   return !session.metadata.audio_write_failed && !session.metadata.audio_missing
     && ['recording_offline', 'paused', 'stopped_local', 'mock_uploading', 'error'].includes(session.status)
-    && chunkCount > 0 && (!session.knowledge_session_id || missingCount > 0 || canRetry(session));
+    && chunkCount > 0 && (!session.knowledge_session_id || missingCount > 0 || canRetry(session) || !!session.metadata.replacement_required);
 }
 
 // ── Stop-with-retry helper ─────────────────────────────────────
 //
-// Shared by _finalizeStop() (live online stop) and mockUpload() (offline-
-// flush retry): retries a device-stop call up to 3 times on a retriable
-// ApiError (network/timeout/5xx), and treats a 409 (session already
-// terminal) as success rather than failure — a retry after a dropped
-// response whose first attempt actually succeeded server-side must not
-// re-fail just because the session has already moved on.
-
+// A legacy device stop can report an already acknowledged end after a lost response.
+// Structured session_closed / session_cancelled refusals must reach the delivery path.
 async function _stopWithRetry(stopFn: () => Promise<void>): Promise<void> {
   let stopErr: unknown = null;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -253,7 +249,8 @@ async function _stopWithRetry(stopFn: () => Promise<void>): Promise<void> {
       await stopFn();
       return;
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) return;
+      if (e instanceof ApiError && e.status === 409 && !e.code
+        && e.message === 'This knowledge session is terminal and cannot be changed.') return;
       stopErr = e;
       if (!(e instanceof ApiError && e.retriable)) break;
     }
@@ -319,7 +316,7 @@ export interface BackendStopIssue {
 
 type ServerEnd = Awaited<ReturnType<typeof getKnowledgeSessionServerState>>;
 type Delivery = { synced: boolean; error?: string };
-type DeliveryOptions = { manual?: boolean; stopping?: boolean; ended?: ServerEnd };
+type DeliveryOptions = { manual?: boolean; stopping?: boolean; server?: ServerEnd; refusal?: ApiError; remoteId?: string };
 const inFlight = new Map<string, Promise<Delivery>>();
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retrying = false;
@@ -333,7 +330,7 @@ function activeId() {
 
 function canRetry(s: LocalKnowledgeSession) {
   return s.status === 'stopped_local' && s.metadata.backend_stop_pending === true
-    && !s.metadata.audio_missing && !s.metadata.audio_write_failed;
+    && !s.metadata.replacement_required && !s.metadata.audio_missing && !s.metadata.audio_write_failed;
 }
 
 function showSession(session: LocalKnowledgeSession, chunks?: AudioChunkMetadata[]) {
@@ -365,6 +362,23 @@ async function _applySynced(id: string, ended?: ServerEnd): Promise<boolean> {
 
 class MissingAudio extends Error {}
 
+function refusalReason(error: unknown): LocalKnowledgeSession['metadata']['replacement_reason'] {
+  if (!(error instanceof ApiError) || error.code === 'active_room_conflict') return;
+  if (error.status === 403) return 'forbidden';
+  if (error.status === 404) return 'not_found';
+  if (error.status !== 409) return;
+  if (error.code === 'session_closed') return 'closed';
+  if (error.code === 'session_cancelled') return 'cancelled';
+  return 'refused';
+}
+
+async function canReplaceAutomatically(s: LocalKnowledgeSession, server?: ServerEnd) {
+  const state = server ?? await getKnowledgeSessionServerState(s.knowledge_session_id!);
+  if (state.status !== 'cancelled' || state.cancel_reason !== 'no_activity_timeout') return false;
+  const chunks = await offlineStorage.getChunksMeta(s.local_session_id);
+  return chunks.length > 0 && chunks.every(c => needsUpload(c) && !c.uploaded_at);
+}
+
 async function recordIssue(id: string, error: unknown, timeout = false) {
   const s = await offlineStorage.getSession(id);
   if (!s || s.status !== 'stopped_local') return;
@@ -375,8 +389,13 @@ async function recordIssue(id: string, error: unknown, timeout = false) {
     at: new Date().toISOString(),
     attempts: ((s.metadata.backend_stop_issue as BackendStopIssue | undefined)?.attempts ?? 0) + 1,
   };
+  let refusal = refusalReason(error);
+  if (refusal === 'cancelled' && (await offlineStorage.getChunksMeta(id)).some(c => !needsUpload(c) || c.uploaded_at)) {
+    refusal = 'partial';
+  }
   const failed = {
-    ...s, metadata: { ...s.metadata, backend_stop_pending: true, backend_stop_issue: issue,
+    ...s, metadata: { ...s.metadata, backend_stop_pending: !refusal, backend_stop_issue: issue,
+      ...(refusal ? { replacement_required: true, replacement_reason: refusal } : {}),
       ...(error instanceof MissingAudio ? { audio_missing: true } : {}) },
   };
   await offlineStorage.saveSession(failed);
@@ -401,7 +420,8 @@ function scheduleRetry(attempt = 0) {
 function offlinePayload(session: LocalKnowledgeSession) {
   const knowledge_intent = session.session_type === 'expert_interview'
     ? 'collect_knowledge' as const : 'personal_note' as const;
-  const { backend_stop_issue: _issue, backend_stop_pending: _pending, ...metadata } = session.metadata;
+  const { backend_stop_issue: _issue, backend_stop_pending: _pending, replacement_required: _required,
+    replacement_reason: _reason, replacement_payload: _body, replaced_session_id: _old, ...metadata } = session.metadata;
   return {
     title: session.title,
     session_type: (session.session_type === 'free_recording' ? 'voice_note' : session.session_type) as import('./knowledgeSessionApi').KnowledgeSessionType,
@@ -418,14 +438,33 @@ function offlinePayload(session: LocalKnowledgeSession) {
   };
 }
 
-async function prepareDelivery(session: LocalKnowledgeSession, needsDevice: boolean) {
+async function prepareDelivery(session: LocalKnowledgeSession, needsDevice: boolean, replace = false) {
   let s = session;
-  const created = !s.knowledge_session_id;
+  const created = !s.knowledge_session_id || replace;
   if (created) {
-    const remote = await startNowKnowledgeSession(offlinePayload(s));
+    const id = s.local_session_id;
+    const previous = s.knowledge_session_id;
+    if (replace) {
+      // Persist the exact request before sending. Even a lost response followed by a
+      // restart or an edit of the local title must replay the same key and payload.
+      const { replacement_required, replacement_reason, ...metadata } = s.metadata;
+      s = { ...s, metadata: { ...metadata, backend_stop_pending: true,
+        replacement_payload: metadata.replacement_payload ?? JSON.stringify(offlinePayload(s)) } };
+      await offlineStorage.saveSession(s);
+    }
+    const { replacement_payload, replacement_required: _required, replacement_reason: _reason, ...metadata } = s.metadata;
+    const remote = replace
+      ? await startNowKnowledgeSession(JSON.parse(replacement_payload!) as StartNowPayload, id + ':replace:' + previous)
+      : await startNowKnowledgeSession(offlinePayload(s));
     s = { ...s, knowledge_session_id: remote.id, room_id: remote.room_id ?? null, mode: 'online',
-      metadata: { ...s.metadata, backend_stop_pending: true } };
-    await offlineStorage.saveSession(s);
+      remote_session_id: null, device_id: null,
+      metadata: { ...metadata, backend_stop_pending: true, ...(previous ? { replaced_session_id: previous } : {}) } };
+    if (replace) {
+      await offlineStorage.saveReplacement(s);
+      void attachmentsQueueCall(q => q.requeueForReplacement(id));
+    } else {
+      await offlineStorage.saveSession(s);
+    }
     await attachRelatedThreads(remote.id, s.related_thread_ids);
   }
   if (!s.device_id && (created || needsDevice)) {
@@ -433,7 +472,7 @@ async function prepareDelivery(session: LocalKnowledgeSession, needsDevice: bool
     s = { ...s, device_id: device.id };
     await offlineStorage.saveSession(s);
   }
-  if (created) void attachmentsQueueCall(q => q.kick());
+  if (created && !replace) void attachmentsQueueCall(q => q.kick());
   return s;
 }
 
@@ -480,23 +519,45 @@ function deliver(id: string, options: DeliveryOptions = {}): Promise<Delivery> {
       if ((!options.stopping && activeId() === id) || s.metadata.audio_write_failed || s.metadata.audio_missing) {
         return { synced: false };
       }
+      // A late preflight response for the old id cannot affect its replacement.
+      if (options.remoteId && options.remoteId !== s.knowledge_session_id) return { synced: false };
       const missing = (await offlineStorage.getChunksMeta(id)).some(needsUpload);
+      let ended = options.server && isEndedOnServer(options.server) ? options.server : undefined;
+      let refusal = options.refusal;
+      if (options.server?.status === 'cancelled') refusal = new ApiError(409, 'Session cancelled', false, 'session_cancelled');
+      if (options.server?.status === 'closed' && missing) refusal = new ApiError(409, 'Session closed', false, 'session_closed');
       if (s.knowledge_session_id && !options.manual && !canRetry(s)) {
-        return { synced: !!options.ended && !missing && await _applySynced(id, options.ended) };
+        if (refusal && missing && !s.metadata.replacement_required) throw refusal;
+        return { synced: !!ended && !missing && await _applySynced(id, ended) };
       }
-      const session = await prepareDelivery(s, missing);
-      step = 'upload audio';
-      await sendMissing(session);
-      if (!options.ended) {
-        step = 'stop session';
-        update(st => st.currentSession?.local_session_id === id && st.state === 'stopping'
-          ? { ...st, savingStep: 'finalizing' } : st);
-        if (!get(recorderStore).isOnline) throw new Error('Offline');
-        await _stopSessionBackend(session, session.knowledge_session_id!, 'stream');
+
+      let replace = !!s.knowledge_session_id && !!(s.metadata.replacement_payload || s.metadata.replacement_required);
+      // At most one replacement per delivery. Any further refusal needs a new gesture.
+      for (;;) {
+        try {
+          if (refusal && !replace) throw refusal;
+          step = 'create session';
+          const session = await prepareDelivery(s, missing, replace);
+          step = 'upload audio';
+          await sendMissing(session);
+          if (!ended) {
+            step = 'stop session';
+            update(st => st.currentSession?.local_session_id === id && st.state === 'stopping'
+              ? { ...st, savingStep: 'finalizing' } : st);
+            if (!get(recorderStore).isOnline) throw new Error('Offline');
+            await _stopSessionBackend(session, session.knowledge_session_id!, 'stream');
+          }
+          break;
+        } catch (error) {
+          if (replace || !s.knowledge_session_id || refusalReason(error) !== 'cancelled'
+            || !await canReplaceAutomatically(s, options.server)) throw error;
+          replace = true;
+          ended = undefined;
+        }
       }
       clearTimeout(timer);
       await timeoutWrite;
-      if (!await _applySynced(id, options.ended)) throw new Error('Incomplete audio');
+      if (!await _applySynced(id, ended)) throw new Error('Incomplete audio');
       return { synced: true };
     } catch (error) {
       clearTimeout(timer);
@@ -522,6 +583,7 @@ async function _reconcileSessions(sessions: LocalKnowledgeSession[], attempted =
   const now = Date.now();
   const candidates = sessions.filter(s => s.status === 'stopped_local' && s.knowledge_session_id
     && !s.metadata.audio_missing && !s.metadata.audio_write_failed
+    && !s.metadata.replacement_required && !s.metadata.replacement_payload
     && s.local_session_id !== activeId() && !inFlight.has(s.local_session_id)
     && now - (_lastReconcileAt.get(s.local_session_id) ?? -Infinity) >= RECONCILE_MIN_INTERVAL_MS)
     .slice(0, RECONCILE_MAX_SESSIONS);
@@ -532,12 +594,18 @@ async function _reconcileSessions(sessions: LocalKnowledgeSession[], attempted =
       const session = candidates[next++];
       const id = session.local_session_id;
       _lastReconcileAt.set(id, Date.now());
+      const remoteId = session.knowledge_session_id!;
+      let server: ServerEnd | undefined;
+      let refusal: ApiError | undefined;
       try {
-        const server = await getKnowledgeSessionServerState(session.knowledge_session_id!);
-        if (!isEndedOnServer(server)) continue;
-        attempted.add(id);
-        if ((await deliver(id, { ended: server })).synced) changed++;
-      } catch { /* Retry on the next sweep. */ }
+        server = await getKnowledgeSessionServerState(remoteId);
+        if (server.status !== 'cancelled' && !isEndedOnServer(server)) continue;
+      } catch (error) {
+        if (!(error instanceof ApiError) || !refusalReason(error)) continue;
+        refusal = error;
+      }
+      attempted.add(id);
+      if ((await deliver(id, { server, refusal, remoteId })).synced) changed++;
     }
   };
   await Promise.all(Array.from({ length: Math.min(RECONCILE_CONCURRENCY, candidates.length) }, worker));
@@ -1339,7 +1407,7 @@ export const recorderStore = {
       await _reconcileSessions(all, attempted);
       for (const s of all) {
         const id = s.local_session_id;
-        if (id === activeId() || attempted.has(id) || inFlight.has(id)) continue;
+        if (id === activeId() || attempted.has(id) || inFlight.has(id) || s.metadata.replacement_required) continue;
         if (s.knowledge_session_id) {
           if (!canRetry(s)) continue;
         } else if (!isSessionSyncable(s, (await offlineStorage.getSessionStats(id)).chunkCount)) continue;

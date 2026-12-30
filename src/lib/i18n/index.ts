@@ -95,6 +95,10 @@ const translations = {
       audioLocal:        (n: number) => n === 1 ? "Un bloc audio reste sur ce téléphone." : n + " blocs audio restent sur ce téléphone.",
       audioPending:      "L'audio est sur ce téléphone. Il partira au retour du réseau.",
       audioMissing:      "Une partie de l’audio est introuvable sur ce téléphone. L’envoi est suspendu.",
+      replacementReason: (reason: string) => ({
+        cancelled: 'La session a été annulée.', partial: 'La session a été annulée après un envoi partiel.',
+        closed: 'La session est close.', forbidden: 'Le serveur refuse l’accès.', not_found: 'Session introuvable sur ce serveur.',
+      }[reason] ?? 'Le serveur refuse cette session.') + ' L’audio reste sur ce téléphone. Envoyer créera une nouvelle session.',
       sendAudio:         "Envoyer à EigenVertex",
       sendingAudio:      "Envoi en cours…",
       visitTitle:        'Visite',
@@ -344,6 +348,10 @@ const translations = {
       audioLocal:        (n: number) => n === 1 ? "One audio chunk is still on this phone." : n + " audio chunks are still on this phone.",
       audioPending:      "The audio is on this phone. It will be sent when you’re back online.",
       audioMissing:      "Part of the audio is missing on this phone. Uploads are paused.",
+      replacementReason: (reason: string) => ({
+        cancelled: 'The session was cancelled.', partial: 'The session was cancelled after a partial upload.',
+        closed: 'The session is closed.', forbidden: 'The server denied access.', not_found: 'Session not found on this server.',
+      }[reason] ?? 'The server refused this session.') + ' The audio stays on this phone. Sending will create a new session.',
       sendAudio:         "Send to EigenVertex",
       sendingAudio:      "Sending…",
       visitTitle:        'Visit',
