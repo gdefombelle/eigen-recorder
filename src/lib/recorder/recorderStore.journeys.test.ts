@@ -46,11 +46,31 @@ const storage = {
 
 let creations = 0;
 const serverState = vi.fn();
+const creation = vi.fn();
+const startNative = vi.fn();
+const files = [0, 1, 2].map(index => ({
+  index, startMs: 30_000 * index, endMs: 30_000 * (index + 1), mimeType: 'audio/mp4',
+  sizeBytes: 1, isStereo: false,
+}));
+// Real NativeAudioRecorder and importer. Simulate a suspended WebView:
+// the stop scan must find the files without any foreground notification.
+vi.mock('$lib/plugins/eigenAudio', () => ({
+  EigenAudio: {
+    addListener: async () => ({ remove: async () => {} }),
+    startRecording: startNative,
+    stopRecording: async () => ({ durationMs: 90_000 }),
+    listChunks: async () => ({ chunks: files }),
+    readChunk: async ({ index }: { index: number }) => ({ base64: btoa(String(index)) }),
+    getElapsedMs: async () => ({ value: 0 }),
+    getMicLevel: async () => ({ value: 0 }),
+  },
+}));
 const stop = vi.fn();
 const recover = vi.fn();
 vi.mock('./offlineStorage', () => ({ offlineStorage: storage }));
 vi.mock('./knowledgeSessionApi', () => ({
-  startNowKnowledgeSession: async () => {
+  startNowKnowledgeSession: async (...args: unknown[]) => {
+    creation(...args);
     const id = 's' + ++creations;
     calls.push('create ' + id);
     return { id, room_id: 'room-' + id };
@@ -61,7 +81,10 @@ vi.mock('./knowledgeSessionApi', () => ({
     calls.push('device ' + id);
     return { id: 'dev-' + id };
   },
-  getKnowledgeSessionServerState: serverState,
+  getKnowledgeSessionServerState: (id: string) => {
+    calls.push('get ' + id);
+    return serverState(id);
+  },
   attachRelatedThreads: vi.fn(),
   buildDevicePayload: () => ({}),
   toParticipantPayload: () => [],
@@ -84,7 +107,7 @@ vi.mock('$lib/auth/auth', () => ({
 vi.mock('@capacitor/app', () => ({ App: { addListener: vi.fn() } }));
 vi.mock('./chunkQueue', () => ({ chunkQueue: { init: vi.fn() } }));
 vi.mock('./mockRecorderApi', () => ({ mockRecorderApi: {} }));
-vi.mock('$lib/platform', () => ({ isNative: () => true, isIOS: () => false }));
+vi.mock('$lib/platform', () => ({ isNative: () => true, isIOS: () => true }));
 vi.mock('./audioEngine', () => ({ getAudioEngine: () => 'native' }));
 vi.mock('./audioRecorder', () => ({ AudioRecorder: vi.fn(), getSupportedMimeType: () => 'audio/webm' }));
 
@@ -194,6 +217,8 @@ beforeEach(() => {
   vi.stubGlobal('MediaRecorder', FakeRecorder);
   connected = acknowledge = true;
   creations = produced = 0;
+  creation.mockClear();
+  startNative.mockClear();
   serverState.mockReset().mockResolvedValue({ status: 'completed', ended_at: new Date().toISOString() });
   stop.mockReset().mockResolvedValue(undefined);
   recover.mockReset();
@@ -270,7 +295,63 @@ async function sendCopy(id: string) {
   expect((await storage.getChunksMeta(id)).map(c => c.status)).toEqual(emitted.map(() => 'uploaded'));
 }
 
-describe('live delivery and its local backup', () => {
+const visit: CreateSessionParams = {
+  ...note, title: 'Field visit', session_type: 'field_visit',
+  visit: { id: '1c2fdf70-dca7-484a-a204-9ce72f230c12', piano: 123 },
+};
+
+describe('recording journeys across app restarts', () => {
+  it.each([true, false])('delivers the complete visit in order (online at capture: %s)', async online => {
+    connected = online;
+    const store = await launch();
+    const id = await store.createSession(visit);
+    await store.startRecording();
+    expect(startNative).toHaveBeenCalledWith(expect.objectContaining({ sessionId: id, chunkDurationMs: 30_000 }));
+    await vi.advanceTimersByTimeAsync(90_000);
+    await store.autoSyncPending();
+    expect(calls).toEqual([]);
+    await store.stopRecording();
+    if (!online) {
+      expect(calls).toEqual([]);
+      const waiting = await reopen(id);
+      expect(get(waiting).currentSession).toMatchObject({ status: 'stopped_local', knowledge_session_id: null });
+      expect(get(waiting).chunks.map(c => c.status)).toEqual(['saved', 'saved', 'saved']);
+      connected = true;
+      window.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    const order = ['create s1', 'device s1', 'chunk s1 0', 'chunk s1 1', 'chunk s1 2', 'stop s1', 'synced'];
+    expect(calls).toEqual(order);
+    expect(creation).toHaveBeenCalledWith(expect.objectContaining({
+      metadata_json: expect.objectContaining({ sync_surface: 'offline_flush', external_visit: { source: 'pytune', ...visit.visit } }),
+    }), id + ':create');
+    expect(await Promise.all(uploads.map(c => c.blob.text()))).toEqual(['0', '1', '2']);
+    const restart = await reopen(id);
+    await restart.autoSyncPending();
+    expect(get(restart).currentSession).toMatchObject({
+      status: 'synced', duration_ms: 90_000, knowledge_session_id: 's1', device_id: 'dev-s1',
+      metadata: { backend_stopped: true, backend_stop_pending: false },
+    });
+    expect(get(restart).chunks.map(c => c.status)).toEqual(['uploaded', 'uploaded', 'uploaded']);
+    expect(calls).toEqual(order);
+  });
+
+  it('starts a planned Studio visit on its existing session and keeps that identity', async () => {
+    const { store, id } = await startLive({ ...visit, knowledge_session_id: 'planned', planned_session_status: 'ready' });
+    await vi.advanceTimersByTimeAsync(12_800);
+    await store.stopRecording();
+    const restart = await reopen(id);
+    await restart.autoSyncPending();
+    expect(calls).toEqual(['patch planned', 'device planned', 'start planned', 'hello planned',
+      'commit planned', 'stop planned', 'synced']);
+    expect(received).toEqual(Array.from({ length: produced }, (_, i) => i));
+    expect(get(restart).currentSession).toMatchObject({
+      status: 'synced', knowledge_session_id: 'planned', device_id: 'dev-planned', duration_ms: 12_800,
+    });
+    expect(get(restart).currentSession?.metadata.deferred_visit).not.toBe(true);
+    expect(get(restart).chunks.map(c => c.status)).toEqual(['backup_only', 'backup_only']);
+  });
+
   it('keeps the normal live path when all frames are acknowledged', async () => {
     const { store, id } = await startLive();
     await vi.advanceTimersByTimeAsync(12_800);
@@ -279,7 +360,13 @@ describe('live delivery and its local backup', () => {
     expect(received).toEqual(Array.from({ length: produced }, (_, i) => i));
     expect(calls).toEqual(['create s1', 'device s1', 'hello s1', 'commit s1', 'stop s1', 'synced']);
     expect(uploads).toHaveLength(0);
-    expect(get(await reopen(id)).currentSession?.status).toBe('synced');
+    const restart = await reopen(id);
+    await restart.autoSyncPending();
+    expect(get(restart).currentSession).toMatchObject({
+      status: 'synced', knowledge_session_id: 's1', device_id: 'dev-s1', duration_ms: 12_800, mode: 'online',
+    });
+    expect(get(restart).chunks.map(c => c.status)).toEqual(['backup_only', 'backup_only']);
+    expect(calls.at(-1)).toBe('synced');
   });
 
   it('replays the entire 20 s gap in order and receives all acknowledgements', async () => {
@@ -302,6 +389,8 @@ describe('live delivery and its local backup', () => {
     expect(calls).toEqual(['create s1', 'device s1', 'hello s1', 'stop s1']);
     expect((await storage.getSession(id))?.metadata.replacement_reason).toBe('stream_incomplete');
     await sendCopy(id);
+    expect(calls).toEqual(['create s1', 'device s1', 'hello s1', 'stop s1', 'create s2', 'device s2',
+      ...emitted.map((_, i) => 'chunk s2 ' + i), 'stop s2', 'synced']);
   });
 
   it('does not trust an open socket without the final frame acknowledgement', async () => {

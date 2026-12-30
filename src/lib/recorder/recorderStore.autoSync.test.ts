@@ -175,25 +175,6 @@ describe('PyTune visit metadata', () => {
     expect(get(store).currentSession?.metadata.external_visit).toStrictEqual(expected);
   });
 
-  it('sends the stored visit on reconnection', async () => {
-    const offline = await loadStore(false);
-    const localId = await offline.createSession({ ...params, visit: { id, piano: 123 } });
-    const saved: LocalKnowledgeSession = mockSaveSession.mock.calls.at(-1)![0];
-    const pending = { ...saved, status: 'stopped_local' };
-    mockGetAllSessions.mockResolvedValue([pending]);
-    mockGetSession.mockResolvedValue(pending);
-    mockGetSessionStats.mockResolvedValue({ chunkCount: 1, totalBytes: 1000 });
-    mockGetChunksMeta.mockResolvedValue([makeChunk(localId)]);
-
-    const online = await loadStore(true);
-    await online.autoSyncPending();
-
-    expect(mockStartNow).toHaveBeenCalledTimes(1);
-    const metadata = mockStartNow.mock.calls[0][0].metadata_json;
-    expect(metadata.sync_surface).toBe('offline_flush');
-    expect(metadata.external_visit).toStrictEqual({ source: 'pytune', id, piano: 123 });
-  });
-
   it('keeps ordinary sessions free of visit metadata', async () => {
     const store = await loadStore(true);
     await store.createSession({ ...params, session_type: 'meeting' });

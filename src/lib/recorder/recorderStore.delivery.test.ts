@@ -50,8 +50,6 @@ const register = vi.fn();
 const attach = vi.fn();
 const kick = vi.fn();
 const stop = vi.fn();
-const patchPlanned = vi.fn();
-const startPlanned = vi.fn();
 const nativeStart = vi.fn();
 const listChunks = vi.fn();
 const readChunk = vi.fn();
@@ -61,8 +59,8 @@ let authenticated = true;
 vi.mock('./offlineStorage', () => ({ offlineStorage: storage }));
 vi.mock('./knowledgeSessionApi', () => ({
   startNowKnowledgeSession: create,
-  syncKnowledgeSessionFromRecorder: patchPlanned,
-  startKnowledgeSession: startPlanned,
+  syncKnowledgeSessionFromRecorder: vi.fn(),
+  startKnowledgeSession: vi.fn(),
   registerKnowledgeSessionDevice: register,
   getKnowledgeSessionServerState: server,
   attachRelatedThreads: attach,
@@ -505,20 +503,6 @@ describe('visits stay on the phone until recording ends', () => {
     expect(await api.list('new')).toMatchObject([{ client_attachment_id: 'photo', title: 'Piano' }]);
   });
 
-  it('starts a planned Studio visit immediately and keeps voice notes online', async () => {
-    const store = await launch();
-    const planned = await store.createSession({ ...params, knowledge_session_id: 'planned', planned_session_status: 'ready' });
-    expect(patchPlanned).toHaveBeenCalledWith('planned', expect.any(Object));
-    expect(startPlanned).toHaveBeenCalledWith('planned');
-    expect(create).not.toHaveBeenCalled();
-    expect((await storage.getSession(planned))!.metadata.deferred_visit).not.toBe(true);
-    const note = await store.createSession({ ...params, session_type: 'voice_note' });
-    expect(create).toHaveBeenCalledOnce();
-    expect(register).toHaveBeenCalledTimes(2);
-    expect(await storage.getSession(note)).toMatchObject({ knowledge_session_id: 'new', mode: 'online' });
-    expect((await storage.getSession(note))!.metadata.deferred_visit).not.toBe(true);
-    expect(get(store).syncMode).toBe('stream');
-  });
 });
 
 const requeueForReplacement = vi.fn(async (_id: string) => {});
