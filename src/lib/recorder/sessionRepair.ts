@@ -40,7 +40,8 @@ function repairedSession(session: LocalKnowledgeSession, chunks: AudioChunkMetad
 
 export async function repairSessions(isBusy: (id: string) => boolean): Promise<void> {
   for (const { local_session_id: id, status, metadata } of await offlineStorage.getAllSessions()) {
-    if (isBusy(id) || !['recording_offline', 'paused', 'synced', 'mock_synced'].includes(status)) continue;
+    const partial = status === 'stopped_local' && metadata.server_partial && !metadata.replacement_required;
+    if (isBusy(id) || (!partial && !['recording_offline', 'paused', 'synced', 'mock_synced'].includes(status))) continue;
     let failed: number[] = [];
     if ((status === 'recording_offline' || status === 'paused') && !metadata.stream_capture && isIOS()) {
       try {

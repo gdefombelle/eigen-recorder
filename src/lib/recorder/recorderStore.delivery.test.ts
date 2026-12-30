@@ -111,9 +111,9 @@ vi.mock('./nativeAudioRecorder', () => ({
   },
 }));
 
-async function loadStore() {
+async function loadStore(onLine = true) {
   vi.resetModules();
-  vi.stubGlobal('navigator', { onLine: true, userAgent: 'test', platform: 'test' });
+  vi.stubGlobal('navigator', { onLine, userAgent: 'test', platform: 'test' });
   return import('./recorderStore');
 }
 
@@ -351,9 +351,9 @@ describe('visits stay on the phone until recording ends', () => {
     workspace_id: 'workspace', project_id: 'project', thread_id: 'main', related_thread_ids: ['other'],
   };
 
-  async function launch() {
+  async function launch(online = true) {
     vi.stubGlobal('window', new EventTarget());
-    const { recorderStore: store } = await loadStore();
+    const { recorderStore: store } = await loadStore(online);
     await store.init();
     return store;
   }
@@ -411,23 +411,96 @@ describe('visits stay on the phone until recording ends', () => {
     expect((await destination()).path).toBe('/recorder/session/' + id);
   });
 
-  it('persists an explicit local choice through restart and still accepts a manual send', async () => {
+  async function localVisit() {
     const store = await launch();
     const id = await store.createSession(params);
     store.setSyncMode('local');
     await store.startRecording();
     await store.stopRecording();
-    const saved = (await storage.getSession(id))!;
-    expect(saved.metadata.send_on_gesture).toBe(true);
-    const restart = await launch();
-    await restart.autoSyncPending();
+    expect((await storage.getSession(id))?.metadata.send_on_gesture).toBe(true);
+    expect(await statuses(id)).toEqual(['saved', 'saved', 'saved']);
     expect(create).not.toHaveBeenCalled();
-    expect(trace).toEqual([]);
+    return { store, id };
+  }
+
+  it('keeps a local-only visit private after a restart and reconnection without a gesture', async () => {
+    const { id } = await localVisit();
+    const restart = await launch(false);
+    window.dispatchEvent(new Event('online'));
+    await vi.advanceTimersByTimeAsync(0);
+    await restart.autoSyncPending();
+    const saved = (await storage.getSession(id))!;
+    expect(saved).toMatchObject({
+      status: 'stopped_local', knowledge_session_id: null, metadata: { send_on_gesture: true },
+    });
     const { isSessionSyncable } = await import('./recorderStore');
     expect(isSessionSyncable(saved, 3)).toBe(true);
-    await restart.mockUpload(id);
-    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+    for (const call of [create, register, attach, server, upload, stop]) expect(call).not.toHaveBeenCalled();
   });
+
+  it('remembers an offline send across restart and creates the visit only on reconnection', async () => {
+    const { store, id } = await localVisit();
+    window.dispatchEvent(new Event('offline'));
+    await store.mockUpload(id);
+    const restart = await launch(false);
+    await restart.autoSyncPending();
+    const pending = (await storage.getSession(id))!;
+    expect(pending.status).toBe('stopped_local');
+    expect(pending.metadata).not.toHaveProperty('send_on_gesture');
+    for (const call of [create, register, attach, server, upload, stop]) expect(call).not.toHaveBeenCalled();
+
+    window.dispatchEvent(new Event('online'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+    expect(await storage.getSession(id)).toMatchObject({
+      status: 'synced', knowledge_session_id: 'new', metadata: { backend_stop_pending: false },
+    });
+    expect(await statuses(id)).toEqual(['uploaded', 'uploaded', 'uploaded']);
+  });
+
+  it.each(['upload', 'stop'] as const)(
+    'persists consent before creating a visit, then automatically resumes a failed %s after restart',
+    async failure => {
+      const { store, id } = await localVisit();
+      // Capture the durable record at the first network call, before an error handler can change it.
+      const atCreation: LocalKnowledgeSession[] = [];
+      create.mockImplementationOnce(async () => {
+        atCreation.push((await storage.getSession(id))!);
+        return { id: 'new', room_id: 'new-room' };
+      });
+      if (failure === 'upload') {
+        upload.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('interrupted'));
+      } else {
+        stop.mockRejectedValueOnce(new Error('interrupted'));
+      }
+
+      expect(await store.mockUpload(id)).toBe(false);
+      expect(atCreation).toHaveLength(1);
+      expect(atCreation[0].metadata).not.toHaveProperty('send_on_gesture');
+      expect(trace).toEqual(failure === 'upload' ? [0, 1] : [0, 1, 2, 'stop']);
+      const restart = await launch();
+      const saved = (await storage.getSession(id))!;
+      expect(saved).toMatchObject({
+        status: 'stopped_local', knowledge_session_id: 'new', device_id: 'new-dev',
+        metadata: { backend_stop_pending: true },
+      });
+      expect(saved.metadata).not.toHaveProperty('send_on_gesture');
+      expect(await statuses(id)).toEqual(failure === 'upload'
+        ? ['uploaded', 'saved', 'saved'] : ['uploaded', 'uploaded', 'uploaded']);
+
+      await restart.autoSyncPending();
+      expect(trace).toEqual(failure === 'upload'
+        ? [0, 1, 1, 2, 'stop', 'synced'] : [0, 1, 2, 'stop', 'stop', 'synced']);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(register).toHaveBeenCalledTimes(1);
+      expect(stop).toHaveBeenCalledWith('new', 'new-dev');
+      expect(await statuses(id)).toEqual(['uploaded', 'uploaded', 'uploaded']);
+      expect(await storage.getSession(id)).toMatchObject({
+        status: 'synced', metadata: { backend_stop_pending: false },
+      });
+    },
+  );
 
   it('does not mistake the anonymous default for a deliberate local choice', async () => {
     authenticated = false;
@@ -736,9 +809,9 @@ describe('one startup repair before any retry', () => {
     expect(await storage.getSession('local')).toEqual(original);
   });
 
-  it.each(['recording_offline', 'paused', 'synced'] as const)('holds a %s incomplete stream for manual replacement', async status => {
+  it.each(['recording_offline', 'paused', 'synced', 'stopped_local'] as const)('holds a %s incomplete stream for manual replacement', async status => {
     const original = await legacy(status, ['backup_only', 'backup_only']);
-    if (status === 'synced') {
+    if (status === 'synced' || status === 'stopped_local') {
       await storage.saveSession({ ...original, metadata: { ...original.metadata, server_partial: true } });
     }
     const { recorderStore: store, isSessionSyncable } = await loadStore();
@@ -749,17 +822,24 @@ describe('one startup repair before any retry', () => {
       metadata: { replacement_reason: 'stream_incomplete', replacement_required: true },
     });
     expect(isSessionSyncable(held, 2, 0)).toBe(true);
-    server.mockResolvedValue({ status: 'completed', ended_at: original.ended_at });
+    // The pre-E2 stopped stream is still recording on the server.
+    if (status !== 'stopped_local') server.mockResolvedValue({ status: 'completed', ended_at: original.ended_at });
     const restart = await loadStore();
     await restart.recorderStore.init();
     await restart.recorderStore.autoSyncPending();
     expect(await storage.getSession('local')).toEqual(held);
     expect(await statuses()).toEqual(['backup_only', 'backup_only']);
+    expect(create).not.toHaveBeenCalled();
     expect(trace).toEqual([]);
-    await restart.recorderStore.mockUpload('local');
+    expect(await restart.recorderStore.mockUpload('local')).toBe(true);
     expect(replacementChunks()).toEqual([0, 1]);
+    expect(await Promise.all(upload.mock.calls.map(([chunk]) => chunk.blob.text()))).toEqual(['0', '1']);
+    expect(trace).toEqual([0, 1, 'stop', 'synced']);
+    expect(stop).toHaveBeenCalledWith('new', 'new-dev');
     expect(await statuses()).toEqual(['uploaded', 'uploaded']);
-    expect((await storage.getSession('local'))?.metadata.server_partial).not.toBe(true);
+    const sent = (await storage.getSession('local'))!;
+    expect(sent).toMatchObject({ status: 'synced', knowledge_session_id: 'new' });
+    expect(sent.metadata.server_partial).not.toBe(true);
   });
 
   it('cannot create and mark an empty replacement as sent', async () => {

@@ -214,9 +214,12 @@ function audioLost(session: LocalKnowledgeSession) {
 
 // This predicate is for explicit user gestures. Automatic retries additionally require consent.
 export function isSessionSyncable(session: LocalKnowledgeSession, chunkCount: number, missingCount = chunkCount): boolean {
+  if (chunkCount <= 0) return false;
+  // Even after the last chunk was acknowledged the server stop may still be missing.
+  if (session.status === 'stopped_local') return true;
   return !session.metadata.storage_write_failed && !unsavedStops.has(session.local_session_id)
-    && ['recording_offline', 'paused', 'stopped_local', 'mock_uploading', 'error'].includes(session.status)
-    && chunkCount > 0 && (!session.knowledge_session_id || missingCount > 0 || canRetry(session) || audioLost(session) || !!session.metadata.replacement_required);
+    && ['recording_offline', 'paused', 'mock_uploading', 'error'].includes(session.status)
+    && (!session.knowledge_session_id || missingCount > 0 || audioLost(session) || !!session.metadata.replacement_required);
 }
 
 // ── Stop-with-retry helper ─────────────────────────────────────
@@ -551,6 +554,22 @@ function deliver(id: string, options: DeliveryOptions = {}): Promise<Delivery> {
         return { synced: false };
       }
       if (unsavedStops.has(id) || (!options.manual && s.metadata.send_on_gesture) || (!options.stopping && activeId() === id)) {
+        return { synced: false };
+      }
+      if (options.manual && s.metadata.send_on_gesture) {
+        // Persist consent before any network call, even a first attempt made offline.
+        const { send_on_gesture, ...metadata } = s.metadata;
+        const accepted = { ...s, metadata: { ...metadata, backend_stop_pending: true } };
+        try {
+          await offlineStorage.saveSession(accepted);
+        } catch {
+          holdStop(accepted);
+          return { synced: false };
+        }
+        s = accepted;
+      }
+      if (options.manual && !get(recorderStore).isOnline) {
+        await recordIssue(id, new Error('Offline'));
         return { synced: false };
       }
       if (audioLost(s)) {
@@ -1422,7 +1441,11 @@ export const recorderStore = {
 
   async mockUpload(sessionId?: string): Promise<boolean> {
     const id = sessionId ?? get(recorderStore).currentSession?.local_session_id;
-    if (!id || id === activeId() || unsavedStops.has(id)) return false;
+    if (!id || id === activeId()) return false;
+    if (unsavedStops.has(id)) {
+      await retryUnsavedStops();
+      if (unsavedStops.has(id)) return false;
+    }
     const displayed = get(recorderStore).currentSession;
     if (displayed?.local_session_id === id) transition('mock_uploading');
     const result = await deliver(id, { manual: true });

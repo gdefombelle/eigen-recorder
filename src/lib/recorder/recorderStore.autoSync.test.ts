@@ -307,3 +307,29 @@ describe('autoSyncPending — does not overlap itself', () => {
     expect(mockGetAllSessions).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('explicit send remains available for a stopped recording', () => {
+  it('covers every combination of delivery flags, including an acknowledged last chunk', async () => {
+    const { isSessionSyncable } = await import('./recorderStore');
+    const flags = [
+      'recorded_offline', 'deferred_visit', 'send_on_gesture', 'stream_capture',
+      'server_partial', 'created_from_chunks', 'replacement_required', 'storage_write_failed',
+      'audio_incomplete', 'audio_missing', 'audio_write_failed', 'native_write_failed',
+      'native_capture', 'backend_stopped', 'backend_stop_pending',
+    ];
+    const session = makeSession({ status: 'stopped_local' });
+    // The button is a stronger invariant than the fallback to an automatic
+    // retry. Test both server identities and both remaining-audio states.
+    for (let mask = 0; mask < 2 ** flags.length; mask++) {
+      for (const [bit, flag] of flags.entries()) session.metadata[flag] = !!(mask & (1 << bit));
+      for (const id of [null, 'server']) {
+        session.knowledge_session_id = id;
+        for (const missing of [0, 1]) {
+          if (!isSessionSyncable(session, 1, missing)) throw new Error(JSON.stringify({ mask, id, missing }));
+        }
+      }
+    }
+    expect(isSessionSyncable(session, 0)).toBe(false);
+    expect(isSessionSyncable({ ...session, status: 'synced' }, 1)).toBe(false);
+  });
+});

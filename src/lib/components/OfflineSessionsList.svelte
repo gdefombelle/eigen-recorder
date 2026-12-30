@@ -270,15 +270,22 @@
   async function syncMany(targets: LocalKnowledgeSession[]) {
     if (targets.length === 0 || syncBusy) return;
     if (!authed) { goto('/auth?next=/recorder/offline'); return; }
-    if (!online) return;
     syncIsError = false;
     const sent = new Set<string>();
-    let fail = 0, lastErr = '';
+    let fail = 0, lastErr = '', queued = false;
     for (let i = 0; i < targets.length; i++) {
       const id = targets[i].local_session_id;
       syncStatus  = S.syncProgress(i + 1, targets.length);
       syncingIds  = new Set([id]);
       const err = await syncOne(id);
+      if (err && !online) {
+        const saved = await offlineStorage.getSession(id);
+        if (saved?.metadata.backend_stop_pending && !saved.metadata.send_on_gesture
+          && !saved.metadata.replacement_required && !hasAudioLoss(saved.metadata)) {
+          queued = true;
+          continue;
+        }
+      }
       if (err) { fail++; lastErr = err; } else { sent.add(id); }
     }
     syncingIds = new Set();
@@ -289,7 +296,8 @@
     const messages: string[] = [];
     if (fail) messages.push(S.syncFail(fail, lastErr));
     if (partial) messages.push(sent.size === 1 ? trRec.sentIncomplete : S.syncPartial(sent.size, partial));
-    else if (!fail) messages.push(S.syncOk(sent.size));
+    else if (!fail && sent.size) messages.push(S.syncOk(sent.size));
+    if (queued) messages.push(trRec.audioPending);
     syncIsError = fail > 0;
     syncStatus = messages.join(' ');
   }
@@ -554,7 +562,7 @@
                       <button
                         class="menu-item menu-item-live-room"
                         role="menuitem"
-                        disabled={syncBusy || (authed && !online)}
+                        disabled={syncBusy || (authed && !online && (audioLoss || session.metadata.replacement_required))}
                         onclick={(e) => syncFromMenu(session, e)}
                       >
                         <svg width="13" height="13" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -662,7 +670,7 @@
           <button
             class="sync-selected-btn"
             onclick={() => syncMany(selectedSyncable)}
-            disabled={syncBusy || deleting || (authed && !online)}
+            disabled={syncBusy || deleting || (authed && !online && selectedSyncable.some(s => hasAudioLoss(s.metadata) || s.metadata.replacement_required))}
           >
             {#if syncBusy}
               <span class="spinner-sm"></span> {S.syncing}
