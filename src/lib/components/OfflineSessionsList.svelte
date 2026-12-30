@@ -62,6 +62,7 @@
 
   async function load() {
     loading = true;
+    await recorderStore.init();
     sessions = await offlineStorage.getAllSessions();
     const statsMap: typeof statsBySession = {};
     for (const s of sessions) {

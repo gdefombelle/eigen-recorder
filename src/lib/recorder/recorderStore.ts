@@ -27,6 +27,7 @@ import { NativeAudioRecorder } from './nativeAudioRecorder';
 import { PcmCapture } from './pcmCapture';
 import { LiveStreamClient } from './liveStreamClient';
 import { offlineStorage } from './offlineStorage';
+import { repairSessions } from './sessionRepair';
 import { needsUpload } from './types';
 import { chunkQueue } from './chunkQueue';
 import { mockRecorderApi } from './mockRecorderApi';
@@ -320,7 +321,7 @@ type DeliveryOptions = { manual?: boolean; stopping?: boolean; server?: ServerEn
 const inFlight = new Map<string, Promise<Delivery>>();
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retrying = false;
-let initialized = false;
+let startupRepair: Promise<void> | undefined;
 
 function activeId() {
   const { currentSession, state } = get(recorderStore);
@@ -514,6 +515,7 @@ function deliver(id: string, options: DeliveryOptions = {}): Promise<Delivery> {
   const work = (async (): Promise<Delivery> => {
     let step = 'create session';
     try {
+      await startupRepair;
       const s = await offlineStorage.getSession(id);
       if (!s || s.status === 'synced' || s.status === 'mock_synced') return { synced: !!s };
       if ((!options.stopping && activeId() === id) || s.metadata.audio_write_failed || s.metadata.audio_missing) {
@@ -657,9 +659,10 @@ export const recorderStore = {
 
   // ── Init ──────────────────────────────────────────────────
 
-  init() {
-    if (initialized) return;
-    initialized = true;
+  init(): Promise<void> {
+    if (startupRepair) return startupRepair;
+    startupRepair = repairSessions(id => id === activeId() || inFlight.has(id))
+      .catch(error => console.warn('[Recorder] Session repair failed', error));
     chunkQueue.init(mockRecorderApi);
     void attachmentsQueueCall((q) => q.start());
 
@@ -710,6 +713,7 @@ export const recorderStore = {
         if (user) void recorderStore.autoSyncPending();
       });
     }
+    return startupRepair;
   },
 
   setChunkDuration(ms: number) {
@@ -964,6 +968,7 @@ export const recorderStore = {
   },
 
   async loadSession(localSessionId: string): Promise<void> {
+    await startupRepair;
     const session = await offlineStorage.getSession(localSessionId);
     if (!session) throw new Error(`Session not found: ${localSessionId}`);
 
@@ -1393,7 +1398,7 @@ export const recorderStore = {
   reconcileWithServer(): Promise<number> {
     if (_reconciling) return _reconciling;
     if (!isAuthenticated() || !get(recorderStore).isOnline) return Promise.resolve(0);
-    _reconciling = offlineStorage.getAllSessions().then(all => _reconcileSessions(all))
+    _reconciling = Promise.resolve(startupRepair).then(() => offlineStorage.getAllSessions()).then(all => _reconcileSessions(all))
       .finally(() => { _reconciling = null; });
     return _reconciling;
   },
@@ -1402,6 +1407,7 @@ export const recorderStore = {
     if (_autoSyncing || !isAuthenticated() || !get(recorderStore).isOnline) return;
     _autoSyncing = true;
     try {
+      await startupRepair;
       const all = await offlineStorage.getAllSessions();
       const attempted = new Set<string>();
       await _reconcileSessions(all, attempted);

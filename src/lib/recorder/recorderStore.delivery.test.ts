@@ -473,3 +473,86 @@ describe('replacement of a refused server session', () => {
     expect((await storage.getSession('local'))?.status).toBe('synced');
   });
 });
+
+describe('one startup repair before any retry', () => {
+  async function legacy(status: LocalKnowledgeSession['status'], list: AudioChunkStatus[], noId = false) {
+    await seed(list);
+    const s = (await storage.getSession('local'))!;
+    await storage.saveSession({ ...s, status, duration_ms: 0, ended_at: null,
+      ...(noId ? { knowledge_session_id: null, device_id: null } : {}) });
+    trace.length = 0; // Ignore the fixture's initial write of the legacy status.
+    return (await storage.getSession('local'))!;
+  }
+
+  it.each(['recording_offline', 'paused'] as const)('repairs %s once, keeps every block and waits for a gesture', async status => {
+    await legacy(status, ['saved', 'saved', 'saved']);
+    const last = '2026-01-01T00:00:17.000Z';
+    chunks.get('c0')!.saved_at = last;
+    chunks.get('c1')!.end_ms = 16600;
+    const before = await storage.getChunksMeta('local');
+    const { recorderStore: store } = await loadStore();
+    const init = store.init();
+    expect(store.init()).toBe(init);
+    await Promise.all([store.autoSyncPending(), store.loadSession('local')]);
+    const repaired = (await storage.getSession('local'))!;
+    expect(repaired).toMatchObject({ status: 'stopped_local', duration_ms: 16600, ended_at: last });
+    expect(repaired.metadata).not.toHaveProperty('backend_stop_pending');
+    expect(get(store).elapsedMs).toBe(16600);
+    expect(await storage.getChunksMeta('local')).toEqual(before);
+    expect(blobs.size).toBe(3);
+    const restart = await loadStore();
+    await restart.recorderStore.init();
+    expect(await storage.getSession('local')).toEqual(repaired);
+    expect(trace).toEqual([]);
+    await restart.recorderStore.mockUpload('local');
+    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+  });
+
+  it.each(['synced', 'mock_synced'] as const)('only fixes duration for a fully uploaded %s', async status => {
+    const original = await legacy(status, ['uploaded', 'uploaded']);
+    const { recorderStore: store } = await loadStore();
+    await store.init();
+    expect(await storage.getSession('local')).toEqual({ ...original, duration_ms: 10000 });
+    expect(trace).toEqual([]);
+  });
+
+  it('demotes a false synced state before reconciliation, even when the server already ended', async () => {
+    const original = await legacy('synced', ['uploaded', 'saved']);
+    await storage.saveSession({ ...original, duration_ms: 9500, ended_at: '2026-01-01T00:00:10.000Z' });
+    server.mockResolvedValue({ status: 'completed', ended_at: '2026-01-01T00:00:09.000Z' });
+    const { recorderStore: store } = await loadStore();
+    store.init();
+    await store.autoSyncPending();
+    expect(server).toHaveBeenCalledWith('ks');
+    const repaired = (await storage.getSession('local'))!;
+    expect(repaired).toMatchObject({ status: 'stopped_local', duration_ms: 9500, ended_at: '2026-01-01T00:00:10.000Z' });
+    expect(repaired.metadata).not.toHaveProperty('backend_stop_pending');
+    expect(await statuses()).toEqual(['uploaded', 'saved']);
+    expect(trace).toEqual([]);
+  });
+
+  it('retains the existing automatic send for a repaired recording without a server id', async () => {
+    await legacy('recording_offline', ['saved', 'saved'], true);
+    const { recorderStore: store } = await loadStore();
+    store.init();
+    await store.autoSyncPending();
+    expect(await storage.getSession('local')).toMatchObject({ duration_ms: 10000, status: 'synced' });
+    expect(trace).toEqual([0, 1, 'stop', 'synced']);
+  });
+
+  it.each([{ list: [] }, { list: ['backup_only'] }] as { list: AudioChunkStatus[] }[])('leaves $list alone', async ({ list }) => {
+    const original = await legacy('recording_offline', list);
+    const { recorderStore: store } = await loadStore();
+    await store.init();
+    expect(await storage.getSession('local')).toEqual(original);
+    expect(await statuses()).toEqual(list);
+  });
+
+  it('skips the active recording, including when paused', async () => {
+    const original = await legacy('paused', ['saved']);
+    await loadStore();
+    const { repairSessions } = await import('./sessionRepair');
+    await repairSessions(id => id === 'local');
+    expect(await storage.getSession('local')).toEqual(original);
+  });
+});
