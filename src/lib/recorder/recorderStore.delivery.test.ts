@@ -82,7 +82,7 @@ vi.mock('./chunkQueue', () => ({ chunkQueue: { init: vi.fn() } }));
 vi.mock('./mockRecorderApi', () => ({ mockRecorderApi: {} }));
 vi.mock('./pcmCapture', () => ({ PcmCapture: vi.fn() }));
 vi.mock('./liveStreamClient', () => ({ LiveStreamClient: vi.fn() }));
-vi.mock('$lib/platform', () => ({ isNative: () => true }));
+vi.mock('$lib/platform', () => ({ isNative: () => true, isIOS: () => false }));
 vi.mock('./audioEngine', () => ({ getAudioEngine: () => 'native' }));
 vi.mock('./audioRecorder', () => ({ AudioRecorder: vi.fn(), getSupportedMimeType: () => 'audio/webm' }));
 vi.mock('./nativeAudioRecorder', () => ({

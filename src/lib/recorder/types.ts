@@ -167,6 +167,9 @@ export interface SessionMetadata {
   replaced_session_id?: string;
   audio_missing?: boolean;
   audio_write_failed?: boolean;
+  native_failed_indexes?: number[];
+  native_write_failed?: boolean;
+  native_capture?: boolean;
   external_visit?:   VisitReference & { source: 'pytune' };
   recorded_offline:  boolean;
   device_name:       string;

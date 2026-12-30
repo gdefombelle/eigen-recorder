@@ -196,6 +196,8 @@ function bindChunkWrites(engine: AudioRecorder | NativeAudioRecorder, id: string
         chunk_duration_ms: chunkDurationMs,
         mime_type: engine.mimeType ?? latest.metadata.mime_type,
         ...(failed ? { audio_write_failed: true } : {}),
+        ...('failedIndexes' in engine && engine.failedIndexes?.length ? { native_failed_indexes: engine.failedIndexes } : {}),
+        ...('writeFailed' in engine && engine.writeFailed ? { native_write_failed: true } : {}),
       },
     };
   };
@@ -222,14 +224,16 @@ async function handleChunk(
   // Persist first — never lose audio
   await offlineStorage.saveChunk(meta, blob);
 
-  // A chunk never writes back the session snapshot from before the await.
-  const current = get(recorderStore);
-  if (current.currentSession?.local_session_id !== id) return;
-  update((s) => ({
+  displayStoredChunk(meta);
+}
+
+function displayStoredChunk(meta: AudioChunkMetadata) {
+  // A late block never writes back a session snapshot or changes another recording.
+  update(s => s.currentSession?.local_session_id !== meta.local_session_id ? s : {
     ...s,
-    chunks: [...s.chunks, meta],
-    totalSizeBytes: s.totalSizeBytes + blob.size,
-  }));
+    chunks: [...s.chunks, meta].sort((a, b) => a.chunk_index - b.chunk_index),
+    totalSizeBytes: s.totalSizeBytes + meta.size_bytes,
+  });
 }
 
 // This predicate is for explicit user gestures. Automatic retries additionally require consent.
@@ -1144,6 +1148,7 @@ export const recorderStore = {
     if (useNativeEngine) {
       const native = new NativeAudioRecorder();
       finishWrites = bindChunkWrites(native, currentSession.local_session_id, chunkDurationMs);
+      native.onStored = displayStoredChunk;
       native.onInterrupted = () => {
         if (get(recorderStore).state !== 'recording_offline') return;
         stopTimer();
@@ -1192,6 +1197,7 @@ export const recorderStore = {
       started_at: currentSession.started_at ?? now,
       metadata: {
         ...currentSession.metadata,
+        ...(useNativeEngine ? { native_capture: true } : {}),
         chunk_duration_ms: chunkDurationMs,
         ...(currentSession.metadata.deferred_visit && syncMode === 'local' && getUser() ? { send_on_gesture: true } : {}),
       },

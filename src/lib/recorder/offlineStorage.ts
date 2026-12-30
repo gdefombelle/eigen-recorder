@@ -1,3 +1,5 @@
+import { isIOS } from '$lib/platform';
+import { EigenAudio } from '$lib/plugins/eigenAudio';
 import { needsUpload } from './types';
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type {
@@ -185,6 +187,7 @@ export const offlineStorage = {
       }
       await tx.done;
     });
+    if (isIOS()) await EigenAudio.deleteChunks({ sessionId });
   },
 
   /**

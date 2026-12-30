@@ -1,17 +1,20 @@
 // NativeAudioRecorder — wraps EigenAudioPlugin (Capacitor) with the same interface
 // as the web AudioRecorder, so recorderStore.ts routes transparently.
 //
-// Key differences vs web:
-//   • Chunks arrive as file:// URIs after stopRecording() (not during via ondataavailable)
-//   • Levels and elapsed are polled async; synchronous getters return last cached value
-//   • Stereo is real (two physical mics via AVAudioEngine polar patterns)
+// Swift stores finalized files on disk. A small notification triggers the
+// IndexedDB import, and the final pass also covers a suspended WebView.
 
+import { t } from '$lib/i18n';
 import { EigenAudio } from '$lib/plugins/eigenAudio';
-import type { EigenAudioChunk } from '$lib/plugins/eigenAudio';
+import { importNativeChunks } from './nativeChunks';
+import type { AudioChunkMetadata } from './types';
 
 export class NativeAudioRecorder {
-  mimeType = 'audio/x-caf';
+  mimeType = 'audio/mp4';
+  failedIndexes: number[] = [];
+  writeFailed = false;
 
+  onStored?: (chunk: AudioChunkMetadata) => void;
   onChunk?: (blob: Blob, chunkIndex: number, startMs: number, endMs: number) => void;
   onError?: (err: Error) => void;
   onStop?:  () => void;
@@ -22,6 +25,7 @@ export class NativeAudioRecorder {
   /** The interruption ended but capture is still paused — the user must tap Resume. */
   onInterruptionEnded?: () => void;
 
+  private _sessionId?: string;
   private _levelL   = 0;
   private _levelR   = 0;
   private _elapsed  = 0;
@@ -42,21 +46,35 @@ export class NativeAudioRecorder {
   // ── Start ───────────────────────────────────────────────────
 
   async start(sessionId: string, timesliceMs = 5000, voiceProcessing = false): Promise<void> {
-    await EigenAudio.startRecording({
-      sessionId,
-      chunkDurationMs: timesliceMs,
-      // Voice Processing I/O is a single-voice path — stereo capture doesn't
-      // apply together with it (see EigenAudioPlugin.swift's startRecording).
-      stereo:          !voiceProcessing,
-      sampleRate:      48000,
-      voiceProcessing,
-    });
-    this._startPolling();
-    this._listeners = await Promise.all([
-      EigenAudio.addListener('recordingInterrupted',      () => this.onInterrupted?.()),
-      EigenAudio.addListener('recordingResumed',           () => this.onAutoResumed?.()),
-      EigenAudio.addListener('recordingInterruptionEnded', () => this.onInterruptionEnded?.()),
-    ]);
+    this._sessionId = sessionId;
+    this._elapsed = 0;
+    this.failedIndexes = [];
+    this.writeFailed = false;
+    try {
+      this._listeners.push(await EigenAudio.addListener('chunkSaved', event => {
+        if (event.sessionId !== sessionId || this._sessionId !== sessionId) return;
+        // A transient read/write failure must not stop the microphone. The full
+        // manifest is retried at stop, where any remaining failures are reported.
+        void importNativeChunks(sessionId, { index: event.index, onStored: this.onStored }).catch(() => {});
+      }));
+      this._listeners.push(await EigenAudio.addListener('recordingInterrupted', () => this.onInterrupted?.()));
+      this._listeners.push(await EigenAudio.addListener('recordingResumed', () => this.onAutoResumed?.()));
+      this._listeners.push(await EigenAudio.addListener('recordingInterruptionEnded', () => this.onInterruptionEnded?.()));
+
+      await EigenAudio.startRecording({
+        sessionId,
+        chunkDurationMs: timesliceMs,
+        // Voice Processing I/O is a single-voice path, incompatible with stereo.
+        stereo: !voiceProcessing,
+        sampleRate: 48000,
+        voiceProcessing,
+      });
+      this._startPolling();
+    } catch (error) {
+      this._sessionId = undefined;
+      await this._removeListeners();
+      throw error;
+    }
   }
 
   // ── Pause / Resume ──────────────────────────────────────────
@@ -70,44 +88,43 @@ export class NativeAudioRecorder {
   async resume(): Promise<void> { await EigenAudio.resumeRecording(); }
 
   // ── Stop ────────────────────────────────────────────────────
-  // Fetches each .caf chunk file as a Blob and fires onChunk callbacks
-  // so the rest of the app (IndexedDB, share, upload) works identically to web.
 
   async stop(): Promise<void> {
+    const id = this._sessionId;
+    this._sessionId = undefined;
     this._stopPolling();
     await this._removeListeners();
 
-    let result: { chunks: EigenAudioChunk[]; durationMs: number };
     try {
-      result = await EigenAudio.stopRecording();
-    } catch (err) {
-      this.onError?.(err instanceof Error ? err : new Error(String(err)));
-      this.onStop?.();
-      return;
+      const result = await EigenAudio.stopRecording();
+      this._elapsed = result.durationMs;
+      this.writeFailed = !!result.writeFailed;
+    } catch {
+      // The bridge may fail after saving files. Still import the readable ones.
+      this.writeFailed = true;
     }
 
-    // Use the end of the actual capture, not the last UI polling tick.
-    this._elapsed = result.chunks.at(-1)?.endMs ?? result.durationMs;
-
-    // Build Blob from base64 data returned by Swift plugin.
-    // fetch('file://') is blocked in WKWebView — base64 in the response avoids this.
-    for (const chunk of result.chunks) {
+    if (id) {
       try {
-        const raw = chunk as EigenAudioChunk & { base64?: string };
-        if (!raw.base64) throw new Error(`No base64 data for chunk ${chunk.index}`);
-        const bytes = Uint8Array.from(atob(raw.base64), (c) => c.charCodeAt(0));
-        const blob  = new Blob([bytes], { type: chunk.mimeType });
-        this.mimeType = chunk.mimeType;
-        this.onChunk?.(blob, chunk.index, chunk.startMs, chunk.endMs);
-      } catch (err) {
-        this.onError?.(new Error(`Chunk ${chunk.index} decode failed: ${err}`));
+        const { failed, endMs } = await importNativeChunks(id, { onStored: this.onStored });
+        // The manifest reports disk write failures separately from unreadable files.
+        if (failed.includes(-1)) this.writeFailed = true;
+        this.failedIndexes = failed.filter(index => index >= 0);
+        if (endMs > 0) this._elapsed = endMs;
+        else if (this._elapsed > 0) this.writeFailed = true;
+      } catch {
+        this.writeFailed = true;
       }
     }
-
+    if (this.writeFailed || this.failedIndexes.length) this.onError?.(new Error(t().recorder.audioWriteFailed));
     this.onStop?.();
   }
 
-  release(): void { this._stopPolling(); void this._removeListeners(); }
+  release(): void {
+    this._sessionId = undefined;
+    this._stopPolling();
+    void this._removeListeners();
+  }
 
   // ── Synchronous getters (backed by async polling) ───────────
 
@@ -138,11 +155,13 @@ export class NativeAudioRecorder {
   private _startPolling() {
     this._stopPolling();
     this._poll = setInterval(async () => {
+      const poll = this._poll;
       try {
         const [elRes, lvlRes] = await Promise.all([
           EigenAudio.getElapsedMs(),
           EigenAudio.getMicLevel(),
         ]);
+        if (this._poll !== poll) return;
         this._elapsed = elRes.value;
         this._levelL  = (lvlRes as { left?: number; right?: number; value: number }).left  ?? lvlRes.value;
         this._levelR  = (lvlRes as { left?: number; right?: number; value: number }).right ?? lvlRes.value;

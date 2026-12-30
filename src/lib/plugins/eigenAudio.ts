@@ -6,7 +6,7 @@ import { registerPlugin } from '@capacitor/core';
 // ── Plugin contract (mirrors EigenAudioPlugin.swift) ──────────────────────
 
 export interface EigenAudioChunk {
-  path:      string;   // file:// URI in iOS sandbox
+  path?:     string;   // legacy file:// URI in iOS sandbox
   index:     number;
   startMs:   number;
   endMs:     number;
@@ -31,8 +31,8 @@ export interface EigenAudioStartOptions {
 }
 
 export interface EigenAudioStopResult {
-  chunks:     EigenAudioChunk[];
   durationMs: number;
+  writeFailed?: boolean;
 }
 
 export interface EigenAudioPlugin {
@@ -44,6 +44,13 @@ export interface EigenAudioPlugin {
   pauseRecording(): Promise<void>;
   resumeRecording(): Promise<void>;
   stopRecording(): Promise<EigenAudioStopResult>;
+  listChunks(options: { sessionId: string }): Promise<{ chunks: EigenAudioChunk[]; writeFailed?: boolean }>;
+  readChunk(options: { sessionId: string; index: number }): Promise<{ base64: string }>;
+  deleteChunks(options: { sessionId: string }): Promise<void>;
+  addListener(
+    event: 'chunkSaved',
+    cb: (data: { sessionId: string; index: number }) => void,
+  ): Promise<{ remove: () => Promise<void> }>;
   getElapsedMs(): Promise<{ value: number }>;
   getMicLevel(): Promise<{ value: number }>;
   mergeChunks(options: { sessionId: string }): Promise<{

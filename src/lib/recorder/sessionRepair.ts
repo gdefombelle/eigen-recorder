@@ -1,3 +1,5 @@
+import { isIOS } from '$lib/platform';
+import { importNativeChunks } from './nativeChunks';
 import { needsUpload, type AudioChunkMetadata, type LocalKnowledgeSession } from './types';
 import { offlineStorage } from './offlineStorage';
 
@@ -27,10 +29,25 @@ function repairedSession(session: LocalKnowledgeSession, chunks: AudioChunkMetad
 export async function repairSessions(isBusy: (id: string) => boolean): Promise<void> {
   for (const { local_session_id: id, status } of await offlineStorage.getAllSessions()) {
     if (isBusy(id) || !['recording_offline', 'paused', 'synced', 'mock_synced'].includes(status)) continue;
+    let failed: number[] = [];
+    if ((status === 'recording_offline' || status === 'paused') && isIOS()) {
+      try {
+        ({ failed } = await importNativeChunks(id, { isBusy: () => isBusy(id) }));
+      } catch {
+        // Keep the rest of the archive available even if this manifest is unreadable.
+        failed = [-1];
+      }
+    }
     const chunks = await offlineStorage.getChunksMeta(id);
     const current = await offlineStorage.getSession(id);
     if (!current || isBusy(id)) continue;
     const repaired = repairedSession(current, chunks);
-    if (repaired) await offlineStorage.saveSession(repaired);
+    if (failed.length) {
+      const session = repaired ?? current;
+      await offlineStorage.saveSession({
+        ...session, status: 'stopped_local',
+        metadata: { ...session.metadata, audio_write_failed: true, native_failed_indexes: failed },
+      });
+    } else if (repaired) await offlineStorage.saveSession(repaired);
   }
 }

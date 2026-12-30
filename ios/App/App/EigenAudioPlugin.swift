@@ -24,6 +24,9 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "stopRecording",     returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getElapsedMs",      returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getMicLevel",       returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "listChunks",       returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "readChunk",        returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "deleteChunks",     returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "mergeChunks",       returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "keychainGet",    returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "keychainSet",    returnType: CAPPluginReturnPromise),
@@ -118,7 +121,23 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     // actually ours to act on.
     private var isInterrupted: Bool = false
 
-    private var savedChunks: [[String: Any]] = []
+    // Only the timeline is retained. The M4A payload stays on disk until readChunk.
+    private struct Chunk: Codable {
+        let index: Int
+        let startMs: Double
+        let endMs: Double
+        let mimeType: String
+        let sizeBytes: Int
+        let isStereo: Bool
+
+        var metadata: [String: Any] {
+            ["index": index, "startMs": startMs, "endMs": endMs,
+             "mimeType": mimeType, "sizeBytes": sizeBytes, "isStereo": isStereo]
+        }
+    }
+
+    private var manifest: [Chunk] = []
+    private var writeFailed = false
     private var _levelL: Float = 0
     private var _levelR: Float = 0
 
@@ -133,7 +152,24 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     // ── startRecording ─────────────────────────────────────────────────────
 
     @objc func startRecording(_ call: CAPPluginCall) {
-        sessionId  = call.getString("sessionId")    ?? UUID().uuidString
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.startRecording(call) }
+            return
+        }
+        // The timer, interruption callbacks and all recorder transitions are serialized.
+        guard recorder == nil, let id = call.getString("sessionId"),
+              let dir = chunkDirectory(id) else {
+            call.reject("Invalid session or recording already in progress"); return
+        }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            guard try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty else {
+                call.reject("Recording folder is already in use"); return
+            }
+        } catch {
+            call.reject("Cannot prepare the recording folder"); return
+        }
+        sessionId = id
         chunkDurMs = call.getInt("chunkDurationMs") ?? 5000
         let stereo = call.getBool("stereo")         ?? true
         let sr     = Double(call.getInt("sampleRate") ?? 48_000)
@@ -145,10 +181,12 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         // Dictaphone Mode, not multi-speaker Interview capture.
         let voiceProcessing = call.getBool("voiceProcessing") ?? false
 
-        savedChunks      = []
+        manifest         = []
+        writeFailed      = false
         chunkIndex       = 0
         pausedAccumMs    = 0
         isPaused         = false
+        pauseStartDate   = nil
         currentChunkStart = 0
 
         // 1. Configure AVAudioSession
@@ -202,18 +240,9 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        // 4 & 5. Timers MUST run on the main RunLoop (Capacitor calls plugin on background thread)
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.chunkTimer = Timer.scheduledTimer(
-                withTimeInterval: Double(self.chunkDurMs) / 1000.0,
-                repeats: true
-            ) { [weak self] _ in self?.rotateChunk() }
-
-            self.levelTimer = Timer.scheduledTimer(
-                withTimeInterval: 0.08,
-                repeats: true
-            ) { [weak self] _ in self?.updateLevels() }
+        scheduleRotation()
+        levelTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+            self?.updateLevels()
         }
 
         isInterrupted = false
@@ -246,6 +275,11 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     // which already reports success/failure accurately.
 
     @objc private func handleInterruption(_ notification: Notification) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.handleInterruption(notification) }
+            return
+        }
+        guard recorder != nil else { return }
         guard let info = notification.userInfo,
               let typeValue = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeValue)
@@ -300,20 +334,17 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             pausedAccumMs += Date().timeIntervalSince(ps) * 1000
         }
         isPaused = false
-        currentChunkStart = elapsedMs()
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.chunkTimer = Timer.scheduledTimer(
-                withTimeInterval: Double(self.chunkDurMs) / 1000.0,
-                repeats: true
-            ) { [weak self] _ in self?.rotateChunk() }
-        }
+        scheduleRotation()
         return true
     }
 
     // ── pauseRecording ─────────────────────────────────────────────────────
 
     @objc func pauseRecording(_ call: CAPPluginCall) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.pauseRecording(call) }
+            return
+        }
         guard !isPaused else { call.resolve(); return }
         chunkTimer?.invalidate()
         chunkTimer = nil
@@ -327,6 +358,10 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     // ── resumeRecording ────────────────────────────────────────────────────
 
     @objc func resumeRecording(_ call: CAPPluginCall) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.resumeRecording(call) }
+            return
+        }
         guard isPaused else { call.resolve(); return }
         guard let recorder else {
             call.reject("No active recorder to resume.", "NO_RECORDER")
@@ -360,31 +395,24 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             pausedAccumMs += Date().timeIntervalSince(ps) * 1000
         }
         isPaused = false
-        currentChunkStart = elapsedMs()
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.chunkTimer = Timer.scheduledTimer(
-                withTimeInterval: Double(self.chunkDurMs) / 1000.0,
-                repeats: true
-            ) { [weak self] _ in self?.rotateChunk() }
-        }
+        scheduleRotation()
         call.resolve()
     }
 
     // ── stopRecording ──────────────────────────────────────────────────────
 
     @objc func stopRecording(_ call: CAPPluginCall) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.stopRecording(call) }
+            return
+        }
         chunkTimer?.invalidate(); chunkTimer = nil
         levelTimer?.invalidate(); levelTimer = nil
         NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
         isInterrupted = false
 
-        // Stop BEFORE reading — AVAudioRecorder writes the MOOV atom on stop().
-        // Reading before stop() gives incomplete M4A that browsers can't play.
-        recorder?.stop()
-        finaliseCurrentChunk()
-        recorder = nil
+        let duration = elapsedMs()
+        finaliseCurrentChunk(endMs: duration)
 
         // Switch to playback so WKWebView can play audio after recording ends.
         // Without this the .record category blocks HTML5 audio output.
@@ -392,9 +420,8 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         try? audioSession.setCategory(.playback, mode: .default, options: [])
         try? audioSession.setActive(true)
 
-        let result = savedChunks
-        savedChunks = []
-        call.resolve(["chunks": result, "durationMs": elapsedMs()])
+        manifest.removeAll()
+        call.resolve(["durationMs": duration, "writeFailed": writeFailed])
     }
 
     // ── getElapsedMs ───────────────────────────────────────────────────────
@@ -403,27 +430,134 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve(["value": elapsedMs()])
     }
 
-    // ── getMicLevel ────────────────────────────────────────────────────────
+    // ── Stored recording ──────────────────────────────────────────────────
+
+    // Both UUIDs and the legacy local_<time>_<suffix> ids are single path components.
+    private func chunkDirectory(_ id: String) -> URL? {
+        guard !id.isEmpty, id.utf8.count <= 255,
+              id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") })
+        else { return nil }
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .resolvingSymlinksInPath()
+        let root = docs.appendingPathComponent("EigenChunks", isDirectory: true)
+        let dir = root.appendingPathComponent(id, isDirectory: true)
+        guard root.resolvingSymlinksInPath().path == root.path,
+              dir.resolvingSymlinksInPath().path == dir.path else { return nil }
+        return dir
+    }
+
+    private func chunkFile(_ dir: URL, index: Int) -> URL {
+        dir.appendingPathComponent(String(format: "chunk_%04ld.m4a", index))
+    }
+
+    private func validatedFile(_ url: URL) throws -> AVAudioFile {
+        guard url.resolvingSymlinksInPath().path == url.path else { throw CocoaError(.fileReadNoPermission) }
+        let file = try AVAudioFile(forReading: url)
+        guard file.length > 0, file.fileFormat.sampleRate > 0 else { throw CocoaError(.fileReadCorruptFile) }
+        return file
+    }
+
+    private func storedChunks(_ dir: URL) throws -> (chunks: [Chunk], writeFailed: Bool) {
+        guard FileManager.default.fileExists(atPath: dir.path) else { return ([], false) }
+        let url = dir.appendingPathComponent("chunks.json")
+        guard url.resolvingSymlinksInPath().path == url.path else { throw CocoaError(.fileReadNoPermission) }
+        var chunks: [Chunk] = []
+        var failed = false
+        if FileManager.default.fileExists(atPath: url.path) {
+            do {
+                chunks = try JSONDecoder().decode([Chunk].self, from: Data(contentsOf: url))
+            } catch {
+                failed = true
+            }
+        }
+        // E1 recordings have no manifest. Also recover a finished file if the app
+        // stopped between its rename and the atomic replacement of chunks.json.
+        let known = Set(chunks.map(\.index))
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        let missing = names.compactMap { name -> Int? in
+            guard name.hasPrefix("chunk_"), name.hasSuffix(".m4a"),
+                  let index = Int(name.dropFirst(6).dropLast(4)), index >= 0,
+                  name == chunkFile(dir, index: index).lastPathComponent,
+                  !known.contains(index) else { return nil }
+            return index
+        }.sorted()
+        for index in missing {
+            do {
+                let fileURL = chunkFile(dir, index: index)
+                let file = try validatedFile(fileURL)
+                let size = try fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                let start = chunks.last(where: { $0.index < index })?.endMs ?? 0
+                let end = start + Double(file.length) * 1000 / file.fileFormat.sampleRate
+                chunks.append(Chunk(index: index, startMs: start, endMs: end, mimeType: "audio/mp4",
+                                    sizeBytes: size, isStereo: file.fileFormat.channelCount >= 2))
+            } catch {
+                // In particular, do not replay an unfinished legacy file with no MOOV atom.
+                failed = true
+            }
+        }
+        return (chunks.sorted { $0.index < $1.index }, failed)
+    }
+
+    @objc func listChunks(_ call: CAPPluginCall) {
+        guard let id = call.getString("sessionId"), let dir = chunkDirectory(id) else {
+            call.reject("Invalid session"); return
+        }
+        do {
+            let result = try storedChunks(dir)
+            call.resolve(["chunks": result.chunks.map(\.metadata), "writeFailed": result.writeFailed])
+        } catch {
+            call.reject("Cannot list recording chunks")
+        }
+    }
+
+    @objc func readChunk(_ call: CAPPluginCall) {
+        guard let id = call.getString("sessionId"), let dir = chunkDirectory(id),
+              let index = call.getInt("index"), index >= 0 else {
+            call.reject("Invalid session or chunk index"); return
+        }
+        do {
+            let url = chunkFile(dir, index: index)
+            _ = try validatedFile(url)
+            let data = try Data(contentsOf: url)
+            call.resolve(["base64": data.base64EncodedString()])
+        } catch {
+            call.reject("Cannot read recording chunk")
+        }
+    }
+
+    @objc func deleteChunks(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            guard let id = call.getString("sessionId"), let dir = self.chunkDirectory(id) else {
+                call.reject("Invalid session"); return
+            }
+            guard self.recorder == nil || self.sessionId.caseInsensitiveCompare(id) != .orderedSame else {
+                call.reject("Cannot delete the active recording"); return
+            }
+            do {
+                if FileManager.default.fileExists(atPath: dir.path) {
+                    try FileManager.default.removeItem(at: dir)
+                }
+                call.resolve()
+            } catch {
+                call.reject("Cannot delete recording files")
+            }
+        }
+    }
 
     // ── mergeChunks ───────────────────────────────────────────────────────────
     // Merges all .m4a chunks for a session into one valid M4A file using
     // AVMutableComposition + AVAssetExportSession. Returns base64-encoded result.
 
     @objc func mergeChunks(_ call: CAPPluginCall) {
-        guard let sessionId = call.getString("sessionId") else {
-            call.reject("sessionId required"); return
+        guard let id = call.getString("sessionId"), let dir = chunkDirectory(id) else {
+            call.reject("Invalid session"); return
         }
-
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir  = docs.appendingPathComponent("EigenChunks/\(sessionId)", isDirectory: true)
         let files: [URL]
         do {
-            files = try FileManager.default
-                .contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-                .filter { $0.pathExtension == "m4a" }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            // Only indexed input files, never _merged.m4a or the recorder's temporary file.
+            files = try storedChunks(dir).chunks.map { chunkFile(dir, index: $0.index) }
         } catch {
-            call.reject("Could not list chunks: \(error.localizedDescription)"); return
+            call.reject("Cannot list recording chunks"); return
         }
 
         guard !files.isEmpty else {
@@ -441,6 +575,7 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
         var insertAt = CMTime.zero
         for url in files {
+            guard url.resolvingSymlinksInPath().path == url.path else { continue }
             let asset = AVURLAsset(url: url)
             guard let track = asset.tracks(withMediaType: .audio).first else { continue }
             let range = CMTimeRange(start: .zero, duration: asset.duration)
@@ -501,61 +636,56 @@ public class EigenAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         return Date().timeIntervalSince(start) * 1000 - nowPaused
     }
 
-    private func chunkURL(for index: Int) -> URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir  = docs.appendingPathComponent("EigenChunks/\(sessionId)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("chunk_\(String(format: "%04d", index)).m4a")
+    private func startNextRecorder() -> Bool {
+        guard let dir = chunkDirectory(sessionId) else { return false }
+        let url = dir.appendingPathComponent("_recording.m4a")
+        guard !FileManager.default.fileExists(atPath: url.path),
+              let rec = try? AVAudioRecorder(url: url, settings: recordSettings) else { return false }
+        rec.isMeteringEnabled = true
+        guard rec.prepareToRecord(), rec.record() else { return false }
+        recorder = rec
+        return true
     }
 
-    private func startNextRecorder() -> Bool {
-        currentChunkStart = elapsedMs()
-        let url = chunkURL(for: chunkIndex)
-        guard let rec = try? AVAudioRecorder(url: url, settings: recordSettings) else {
-            print("[EigenAudio] AVAudioRecorder init failed for chunk \(chunkIndex)")
-            return false
-        }
-        rec.isMeteringEnabled = true
-        rec.prepareToRecord()
-        let started = rec.record()
-        if !started {
-            print("[EigenAudio] record() returned false for chunk \(chunkIndex)")
-        }
-        recorder = rec
-        return started
+    private func scheduleRotation() {
+        // Resume continues the same file. Keep its original start time and only
+        // wait out the remaining audio duration, excluding the paused interval.
+        chunkTimer?.invalidate()
+        let remainingMs = Double(chunkDurMs) - (elapsedMs() - currentChunkStart)
+        chunkTimer = Timer.scheduledTimer(withTimeInterval: max(0.01, remainingMs / 1000),
+                                          repeats: false) { [weak self] _ in self?.rotateChunk() }
     }
 
     private func rotateChunk() {
-        // Stop BEFORE reading — ensures MOOV atom is written to disk first.
-        recorder?.stop()
-        finaliseCurrentChunk()
+        guard recorder != nil, !isPaused else { return }
+        let end = elapsedMs()
+        finaliseCurrentChunk(endMs: end)
         chunkIndex += 1
-        _ = startNextRecorder()
+        currentChunkStart = end
+        guard startNextRecorder() else { writeFailed = true; return }
+        scheduleRotation()
     }
 
-    private func finaliseCurrentChunk() {
+    private func finaliseCurrentChunk(endMs: Double) {
         guard let rec = recorder else { return }
-        let url      = rec.url
-        let endMs    = elapsedMs()
-        let channels = (recordSettings[AVNumberOfChannelsKey] as? Int) ?? 1
-
-        // Read file and encode as base64 — fetch('file://') is blocked in WKWebView
-        let data       = (try? Data(contentsOf: url)) ?? Data()
-        let base64     = data.base64EncodedString()
-        let sizeBytes  = data.count
-
-        savedChunks.append([
-            "path":      url.absoluteString,
-            "base64":    base64,
-            "index":     chunkIndex,
-            "startMs":   currentChunkStart,
-            
-            "endMs":     endMs,
-            "sizeBytes": sizeBytes,
-            "mimeType":  "audio/mp4",
-            "isStereo":  channels >= 2,
-            "channels":  channels,
-        ])
+        // AVAudioRecorder writes the MOOV atom only on stop. Until then, the
+        // temporary file is invisible to listChunks, readChunk and mergeChunks.
+        rec.stop()
+        recorder = nil
+        let dir = rec.url.deletingLastPathComponent()
+        let url = chunkFile(dir, index: chunkIndex)
+        do {
+            try FileManager.default.moveItem(at: rec.url, to: url)
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size > 0 else { throw CocoaError(.fileReadCorruptFile) }
+            manifest.append(Chunk(index: chunkIndex, startMs: currentChunkStart, endMs: endMs,
+                                  mimeType: "audio/mp4", sizeBytes: size,
+                                  isStereo: (recordSettings[AVNumberOfChannelsKey] as? Int ?? 1) >= 2))
+            try JSONEncoder().encode(manifest).write(to: dir.appendingPathComponent("chunks.json"), options: .atomic)
+            notifyListeners("chunkSaved", data: ["sessionId": sessionId, "index": chunkIndex])
+        } catch {
+            writeFailed = true
+        }
     }
 
     private func updateLevels() {
