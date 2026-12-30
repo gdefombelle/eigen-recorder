@@ -53,9 +53,10 @@
   // Derived from the store, not isAuthenticated(): get(_user) creates no
   // reactive subscription, so the gate never unlocked after a silent refresh.
   let authed    = $derived($authStore !== null);
-  let syncMode  = $derived(store.syncMode);
+  let deferredVisit = $derived(session?.metadata.deferred_visit === true);
+  let streamMode = $derived(!deferredVisit && store.syncMode === 'stream');
   let hasFileAudio = $derived(store.chunks.some(c => c.status !== 'backup_only'));
-  let isStreaming = $derived(isRecording && syncMode === 'stream' && store.liveStreamState !== 'idle');
+  let isStreaming = $derived(isRecording && streamMode && store.liveStreamState !== 'idle');
   let missingCount = $derived(store.chunks.filter(needsUpload).length);
   let canSend = $derived(session && isSessionSyncable(session, store.chunks.length, missingCount));
   let liveState = $derived(store.liveStreamState);
@@ -124,7 +125,7 @@
         showAttachNotice(tr.scanReduced);
       }
       // Safety net, any scanner: in Stream mode, a long scan during which the live audio frames stopped is reported.
-      if (out.status !== 'cancelled' && streamGapSuspected(before, snap(), Date.now() - startedAt)) showAttachNotice(tr.scanAudioWarning);
+      if (!deferredVisit && out.status !== 'cancelled' && streamGapSuspected(before, snap(), Date.now() - startedAt)) showAttachNotice(tr.scanAudioWarning);
     } finally {
       scanning = false;
     }
@@ -431,6 +432,7 @@
       {#if store.state === 'ready' && store.chunks.length === 0}
         <SyncModeToggle
           mode={store.syncMode}
+          {deferredVisit}
           online={store.isOnline}
           onchange={(m) => recorderStore.setSyncMode(m)}
         />
@@ -445,7 +447,7 @@
       {/if}
 
       <!-- Live stream indicator — during recording in stream mode, and post-stop summary -->
-      {#if isStreaming || (isStopped && syncMode === 'stream' && !hasFileAudio)}
+      {#if isStreaming || (isStopped && streamMode && !hasFileAudio)}
         <StreamingIndicator
           liveStreamState={liveState}
           framesStreamed={store.framesStreamed}
@@ -573,7 +575,7 @@
               </button>
               <p class="signin-sync-hint">{t().auth.signInHint}</p>
             {/if}
-          {:else if !hasFileAudio && !session?.metadata.audio_write_failed && syncMode === 'stream'}
+          {:else if !hasFileAudio && !session?.metadata.audio_write_failed && streamMode}
             <!-- Was live-streamed via PCM WebSocket -->
             <div class="stream-done" class:stream-failed={liveState === 'failed'}>
               <span class="stream-done-icon">◈</span>

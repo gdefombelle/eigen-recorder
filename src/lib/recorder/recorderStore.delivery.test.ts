@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import type { AudioChunkMetadata, AudioChunkStatus, LocalKnowledgeSession } from './types';
+import type { AudioChunkMetadata, AudioChunkStatus, CreateSessionParams, LocalKnowledgeSession } from './types';
 
 const sessions = new Map<string, LocalKnowledgeSession>();
 const chunks = new Map<string, AudioChunkMetadata>();
@@ -50,9 +50,15 @@ const register = vi.fn();
 const attach = vi.fn();
 const kick = vi.fn();
 const stop = vi.fn();
+const patchPlanned = vi.fn();
+const startPlanned = vi.fn();
+const nativeStart = vi.fn();
+let authenticated = true;
 vi.mock('./offlineStorage', () => ({ offlineStorage: storage }));
 vi.mock('./knowledgeSessionApi', () => ({
   startNowKnowledgeSession: create,
+  syncKnowledgeSessionFromRecorder: patchPlanned,
+  startKnowledgeSession: startPlanned,
   registerKnowledgeSessionDevice: register,
   getKnowledgeSessionServerState: server,
   attachRelatedThreads: attach,
@@ -69,7 +75,7 @@ vi.mock('./knowledgeSessionApi', () => ({
 }));
 vi.mock('./attachments/attachmentQueue', () => ({ attachmentQueue: { start: vi.fn(), kick, requeueForReplacement } }));
 vi.mock('$lib/auth/auth', () => ({
-  getUser: () => ({ token: 'test' }), isAuthenticated: () => true, authStore: { subscribe: vi.fn() },
+  getUser: () => authenticated ? { token: 'test' } : null, isAuthenticated: () => authenticated, authStore: { subscribe: vi.fn() },
 }));
 vi.mock('@capacitor/app', () => ({ App: { addListener: vi.fn() } }));
 vi.mock('./chunkQueue', () => ({ chunkQueue: { init: vi.fn() } }));
@@ -83,11 +89,15 @@ vi.mock('./nativeAudioRecorder', () => ({
   NativeAudioRecorder: class {
     mimeType = 'audio/x-caf';
     onChunk!: (blob: Blob, index: number, start: number, end: number) => void;
-    async start() {}
-    async stop() {
-      for (let i = 0; i < 3; i++) this.onChunk(new Blob([String(i)]), i, i * 5000, (i + 1) * 5000);
+    private interval = 5000;
+    async start(id: string, interval: number) {
+      this.interval = interval;
+      nativeStart(id, interval);
     }
-    getElapsedMs() { return 15_000; }
+    async stop() {
+      for (let i = 0; i < 3; i++) this.onChunk(new Blob([String(i)]), i, i * this.interval, (i + 1) * this.interval);
+    }
+    getElapsedMs() { return 3 * this.interval; }
     getMicLevel() { return 0; }
   },
 }));
@@ -123,6 +133,7 @@ async function statuses(id = 'local') {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  authenticated = true;
   vi.clearAllMocks();
   create.mockReset().mockResolvedValue({ id: 'new', room_id: 'new-room' });
   register.mockReset().mockResolvedValue({ id: 'new-dev' });
@@ -147,12 +158,13 @@ describe('durable audio delivery', () => {
     vi.stubGlobal('window', new EventTarget());
     store.init();
     const id = await store.createSession({
-      title: 'Visit', session_type: 'field_visit', subject: '', agenda: '',
+      title: 'Meeting', session_type: 'meeting', subject: '', agenda: '',
       participants: [], location_label: null, knowledge_session_id: null,
     });
     window.dispatchEvent(new Event('offline'));
     await store.startRecording();
     expect(get(store).state).toBe('recording_offline');
+    expect(nativeStart).toHaveBeenCalledWith(id, 5000);
     await store.stopRecording();
 
     const saved = (await storage.getSession(id))!;
@@ -313,6 +325,184 @@ describe('durable audio delivery', () => {
     expect(trace).toEqual(['stop', 'synced']);
     expect(storage.getChunkBlob).not.toHaveBeenCalled();
     expect(await statuses()).toEqual(['backup_only']);
+  });
+});
+
+describe('visits stay on the phone until recording ends', () => {
+  const visit = { id: '01949746-d859-753b-a689-476e2758ea97', piano: 21 };
+  const params: CreateSessionParams = {
+    title: 'Atelier', session_type: 'field_visit', knowledge_session_id: null,
+    subject: 'Piano', agenda: 'Accord', participants: ['Lou'], location_label: 'Salle',
+    geo_lat: 1.25, geo_lng: -2.5, interaction_subtype: 'site_visit', business_context: 'service',
+    knowledge_intent: 'collect_knowledge', target_type: 'corpus', target_corpus_id: 'corpus',
+    workspace_id: 'workspace', project_id: 'project', thread_id: 'main', related_thread_ids: ['other'],
+  };
+
+  async function launch() {
+    vi.stubGlobal('window', new EventTarget());
+    const { recorderStore: store } = await loadStore();
+    await store.init();
+    return store;
+  }
+
+  it('starts a new field visit locally even online, then sends the complete payload and audio', async () => {
+    const store = await launch();
+    const id = await store.createSession(params);
+    await store.startRecording();
+    expect(nativeStart).toHaveBeenCalledWith(id, 30_000);
+    expect(get(store)).toMatchObject({ state: 'recording_offline', liveStreamState: 'idle' });
+    expect(await storage.getSession(id)).toMatchObject({
+      knowledge_session_id: null, device_id: null, metadata: { deferred_visit: true },
+    });
+    await store.autoSyncPending();
+    for (const call of [create, register, attach, server, upload, stop]) expect(call).not.toHaveBeenCalled();
+    const start = (await storage.getSession(id))!.started_at;
+    expect(start).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(90_000);
+    await store.stopRecording();
+    const saved = (await storage.getSession(id))!;
+    expect(saved).toMatchObject({ status: 'synced', duration_ms: 90_000, knowledge_session_id: 'new' });
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Atelier', session_type: 'field_visit', subject: 'Piano', agenda: 'Accord',
+      participants: [{ name: 'Lou' }], location_label: 'Salle', geo_lat: 1.25, geo_lng: -2.5,
+      interaction_subtype: 'site_visit', business_context: 'service', knowledge_intent: 'collect_knowledge',
+      target_type: 'corpus', target_corpus_id: 'corpus', workspace_id: 'workspace', project_id: 'project',
+      thread_id: 'main', metadata_json: expect.objectContaining({
+        sync_surface: 'offline_flush', duration_ms: 90_000, recorded_started_at: start,
+        recorded_ended_at: new Date(Date.parse(start!) + 90_000).toISOString(),
+      }),
+    }), id + ':create');
+    expect(attach).toHaveBeenCalledWith('new', ['other']);
+    expect(create.mock.invocationCallOrder[0]).toBeLessThan(register.mock.invocationCallOrder[0]);
+    expect(register.mock.invocationCallOrder[0]).toBeLessThan(upload.mock.invocationCallOrder[0]);
+    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+  });
+
+  it('recognizes a Pocket reference independently of type, before and after reconnection', async () => {
+    const store = await launch();
+    const { visitDestination } = await import('../visits');
+    window.dispatchEvent(new Event('offline'));
+    const id = await store.createSession({ ...params, session_type: 'meeting', visit });
+    await store.startRecording();
+    expect(nativeStart).toHaveBeenCalledWith(id, 30_000);
+    await store.stopRecording();
+    expect(create).not.toHaveBeenCalled();
+    expect(trace).toEqual([]);
+    const destination = async () => visitDestination({ action: 'open', id: visit.id }, await storage.getAllSessions());
+    expect((await destination()).path).toBe('/recorder/session/' + id);
+    window.dispatchEvent(new Event('online'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][0].metadata_json.external_visit).toEqual({ source: 'pytune', ...visit });
+    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+    expect((await destination()).path).toBe('/recorder/session/' + id);
+  });
+
+  it('persists an explicit local choice through restart and still accepts a manual send', async () => {
+    const store = await launch();
+    const id = await store.createSession(params);
+    store.setSyncMode('local');
+    await store.startRecording();
+    await store.stopRecording();
+    const saved = (await storage.getSession(id))!;
+    expect(saved.metadata.send_on_gesture).toBe(true);
+    const restart = await launch();
+    await restart.autoSyncPending();
+    expect(create).not.toHaveBeenCalled();
+    expect(trace).toEqual([]);
+    const { isSessionSyncable } = await import('./recorderStore');
+    expect(isSessionSyncable(saved, 3)).toBe(true);
+    await restart.mockUpload(id);
+    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+  });
+
+  it('does not mistake the anonymous default for a deliberate local choice', async () => {
+    authenticated = false;
+    const store = await launch();
+    const id = await store.createSession(params);
+    await store.startRecording();
+    await store.stopRecording();
+    expect((await storage.getSession(id))!.metadata.send_on_gesture).not.toBe(true);
+    expect(create).not.toHaveBeenCalled();
+    authenticated = true;
+    await store.autoSyncPending();
+    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+  });
+
+  it.each(['field_visit', 'voice_note'] as const)('freezes the first %s creation across lost responses and restarts', async session_type => {
+    const store = await launch();
+    window.dispatchEvent(new Event('offline'));
+    const id = await store.createSession({ ...params, session_type });
+    await store.startRecording();
+    await store.stopRecording();
+    let storedPayload: string | undefined;
+    create.mockImplementationOnce(async () => {
+      storedPayload = (await storage.getSession(id))?.metadata.creation_payload;
+      throw new Error('response lost');
+    });
+    window.dispatchEvent(new Event('online'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    const original = structuredClone(create.mock.calls[0]);
+    expect(original[1]).toBe(id + ':create');
+    expect(storedPayload).toBe(JSON.stringify(original[0]));
+    expect(upload).not.toHaveBeenCalled();
+    const pending = (await storage.getSession(id))!;
+    await storage.saveSession({ ...pending, title: 'Edited locally' });
+    const restart = await launch();
+    await restart.autoSyncPending();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1]).toStrictEqual(original);
+    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+  });
+
+  it('leaves a photo queued until the backend id is saved', async () => {
+    const store = await launch();
+    const id = await store.createSession(params);
+    await store.startRecording();
+    const { createAttachmentQueue } = await vi.importActual<typeof import('./attachments/attachmentQueue')>('./attachments/attachmentQueue');
+    const { MockAttachmentApi } = await import('./attachments/mockAttachmentApi');
+    const { sha256Hex } = await import('./attachments/imagePrep');
+    const api = new MockAttachmentApi();
+    const file = new Blob(['jpeg'], { type: 'image/jpeg' });
+    let row: import('./attachments/localTypes').LocalAttachment | undefined;
+    const queue = createAttachmentQueue({
+      storage: {
+        async putAttachment(meta) { row = structuredClone(meta); },
+        async getAttachment() { return structuredClone(row); },
+        async getAttachmentsBySession() { return row ? [row] : []; },
+        async getAllAttachments() { return row ? [row] : []; },
+        async getAttachmentBlob() { return file; },
+        async deleteAttachment() { row = undefined; },
+      },
+      getApi: async () => api, isOnline: () => true, now: Date.now, uuid: () => 'photo',
+      getRemoteSessionId: async local => (await storage.getSession(local))?.knowledge_session_id ?? null,
+      random: () => 0.5, setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: vi.fn(),
+    });
+    kick.mockImplementationOnce(queue.kick);
+    await queue.add({ localSessionId: id, file, filename: 'test.jpg', title: 'Piano', kind: 'photo',
+      startOffsetMs: 2000, sha256: await sha256Hex(file) });
+    await queue.whenIdle();
+    expect(api.uploadAttempts).toBe(0);
+    await store.stopRecording();
+    await vi.advanceTimersByTimeAsync(0);
+    await queue.whenIdle();
+    expect(await api.list('new')).toMatchObject([{ client_attachment_id: 'photo', title: 'Piano' }]);
+  });
+
+  it('starts a planned Studio visit immediately and keeps voice notes online', async () => {
+    const store = await launch();
+    const planned = await store.createSession({ ...params, knowledge_session_id: 'planned', planned_session_status: 'ready' });
+    expect(patchPlanned).toHaveBeenCalledWith('planned', expect.any(Object));
+    expect(startPlanned).toHaveBeenCalledWith('planned');
+    expect(create).not.toHaveBeenCalled();
+    expect((await storage.getSession(planned))!.metadata.deferred_visit).not.toBe(true);
+    const note = await store.createSession({ ...params, session_type: 'voice_note' });
+    expect(create).toHaveBeenCalledOnce();
+    expect(register).toHaveBeenCalledTimes(2);
+    expect(await storage.getSession(note)).toMatchObject({ knowledge_session_id: 'new', mode: 'online' });
+    expect((await storage.getSession(note))!.metadata.deferred_visit).not.toBe(true);
+    expect(get(store).syncMode).toBe('stream');
   });
 });
 

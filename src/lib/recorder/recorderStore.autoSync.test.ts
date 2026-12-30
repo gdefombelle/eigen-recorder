@@ -154,14 +154,14 @@ describe('PyTune visit metadata', () => {
   };
   const id = '1c2fdf70-dca7-484a-a204-9ce72f230c12';
 
-  it('saves the reference in the first draft and sends only that reference online', async () => {
+  it('saves only the visit reference and defers creation even online', async () => {
     const store = await loadStore(true);
     const visit = { id, piano: 123, title: 'Visite', participants: ['Alice'] };
     await store.createSession({ ...params, visit });
 
     const expected = { source: 'pytune', id, piano: 123 };
     expect(mockSaveSession.mock.calls[0][0].metadata.external_visit).toStrictEqual(expected);
-    expect(mockStartNow.mock.calls[0][0].metadata_json.external_visit).toStrictEqual(expected);
+    expect(mockStartNow).not.toHaveBeenCalled();
     expect(get(store).currentSession?.metadata.external_visit).toStrictEqual(expected);
   });
 
@@ -196,7 +196,7 @@ describe('PyTune visit metadata', () => {
 
   it('keeps ordinary sessions free of visit metadata', async () => {
     const store = await loadStore(true);
-    await store.createSession(params);
+    await store.createSession({ ...params, session_type: 'meeting' });
 
     expect(mockSaveSession.mock.calls[0][0].metadata).not.toHaveProperty('external_visit');
     expect(mockStartNow.mock.calls[0][0].metadata_json).not.toHaveProperty('external_visit');

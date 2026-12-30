@@ -331,7 +331,7 @@ function activeId() {
 
 function canRetry(s: LocalKnowledgeSession) {
   return s.status === 'stopped_local' && s.metadata.backend_stop_pending === true
-    && !s.metadata.replacement_required && !s.metadata.audio_missing && !s.metadata.audio_write_failed;
+    && !s.metadata.send_on_gesture && !s.metadata.replacement_required && !s.metadata.audio_missing && !s.metadata.audio_write_failed;
 }
 
 function showSession(session: LocalKnowledgeSession, chunks?: AudioChunkMetadata[]) {
@@ -418,22 +418,27 @@ function scheduleRetry(attempt = 0) {
   }, STOP_RETRY_DELAYS_MS[attempt]);
 }
 
-function offlinePayload(session: LocalKnowledgeSession) {
-  const knowledge_intent = session.session_type === 'expert_interview'
-    ? 'collect_knowledge' as const : 'personal_note' as const;
+function offlinePayload(session: LocalKnowledgeSession): StartNowPayload {
+  const options = session.capture_options;
+  const knowledge_intent = options?.knowledge_intent ??
+    (session.session_type === 'expert_interview' ? 'collect_knowledge' : 'personal_note');
+  const target_type = options?.target_type ?? 'inbox';
   const { backend_stop_issue: _issue, backend_stop_pending: _pending, replacement_required: _required,
-    replacement_reason: _reason, replacement_payload: _body, replaced_session_id: _old, ...metadata } = session.metadata;
+    replacement_reason: _reason, replacement_payload: _body, replaced_session_id: _old, creation_payload: _creation,
+    send_on_gesture: _manual, deferred_visit: _visit, ...metadata } = session.metadata;
   return {
+    ...options,
     title: session.title,
     session_type: (session.session_type === 'free_recording' ? 'voice_note' : session.session_type) as import('./knowledgeSessionApi').KnowledgeSessionType,
     subject: session.subject || null, agenda: session.agenda || null,
     location_label: session.location_label,
     participants: toParticipantPayload(session.participants),
-    knowledge_intent, target_type: 'inbox' as const, thread_id: session.thread_id ?? null,
+    knowledge_intent, target_type, thread_id: session.thread_id ?? null,
     request_id: session.local_session_id,
     metadata_json: {
       ...metadata,
-      capture_routing: { knowledge_intent, target_type: 'inbox', target_corpus_id: null, thread_id: session.thread_id ?? null },
+      capture_routing: { knowledge_intent, target_type, target_corpus_id: options?.target_corpus_id ?? null, thread_id: session.thread_id ?? null },
+      recorded_started_at: session.started_at, recorded_ended_at: session.ended_at, duration_ms: session.duration_ms,
       sync_surface: 'offline_flush',
     },
   };
@@ -445,18 +450,14 @@ async function prepareDelivery(session: LocalKnowledgeSession, needsDevice: bool
   if (created) {
     const id = s.local_session_id;
     const previous = s.knowledge_session_id;
-    if (replace) {
-      // Persist the exact request before sending. Even a lost response followed by a
-      // restart or an edit of the local title must replay the same key and payload.
-      const { replacement_required, replacement_reason, ...metadata } = s.metadata;
-      s = { ...s, metadata: { ...metadata, backend_stop_pending: true,
-        replacement_payload: metadata.replacement_payload ?? JSON.stringify(offlinePayload(s)) } };
-      await offlineStorage.saveSession(s);
-    }
-    const { replacement_payload, replacement_required: _required, replacement_reason: _reason, ...metadata } = s.metadata;
-    const remote = replace
-      ? await startNowKnowledgeSession(JSON.parse(replacement_payload!) as StartNowPayload, id + ':replace:' + previous)
-      : await startNowKnowledgeSession(offlinePayload(s));
+    // Read the E1 replacement snapshot too. Neither a lost response nor an
+    // edit between attempts may change the request associated with this key.
+    const { creation_payload, replacement_payload, replacement_required, replacement_reason, ...metadata } = s.metadata;
+    const body = creation_payload ?? replacement_payload ?? JSON.stringify(offlinePayload(s));
+    const key = previous ? id + ':replace:' + previous : id + ':create';
+    s = { ...s, metadata: { ...metadata, backend_stop_pending: true, creation_payload: body } };
+    await offlineStorage.saveSession(s);
+    const remote = await startNowKnowledgeSession(JSON.parse(body) as StartNowPayload, key);
     s = { ...s, knowledge_session_id: remote.id, room_id: remote.room_id ?? null, mode: 'online',
       remote_session_id: null, device_id: null,
       metadata: { ...metadata, backend_stop_pending: true, ...(previous ? { replaced_session_id: previous } : {}) } };
@@ -518,7 +519,7 @@ function deliver(id: string, options: DeliveryOptions = {}): Promise<Delivery> {
       await startupRepair;
       const s = await offlineStorage.getSession(id);
       if (!s || s.status === 'synced' || s.status === 'mock_synced') return { synced: !!s };
-      if ((!options.stopping && activeId() === id) || s.metadata.audio_write_failed || s.metadata.audio_missing) {
+      if ((!options.manual && s.metadata.send_on_gesture) || (!options.stopping && activeId() === id) || s.metadata.audio_write_failed || s.metadata.audio_missing) {
         return { synced: false };
       }
       // A late preflight response for the old id cannot affect its replacement.
@@ -533,7 +534,7 @@ function deliver(id: string, options: DeliveryOptions = {}): Promise<Delivery> {
         return { synced: !!ended && !missing && await _applySynced(id, ended) };
       }
 
-      let replace = !!s.knowledge_session_id && !!(s.metadata.replacement_payload || s.metadata.replacement_required);
+      let replace = !!s.knowledge_session_id && !!(s.metadata.creation_payload || s.metadata.replacement_payload || s.metadata.replacement_required);
       // At most one replacement per delivery. Any further refusal needs a new gesture.
       for (;;) {
         try {
@@ -585,7 +586,7 @@ async function _reconcileSessions(sessions: LocalKnowledgeSession[], attempted =
   const now = Date.now();
   const candidates = sessions.filter(s => s.status === 'stopped_local' && s.knowledge_session_id
     && !s.metadata.audio_missing && !s.metadata.audio_write_failed
-    && !s.metadata.replacement_required && !s.metadata.replacement_payload
+    && !s.metadata.send_on_gesture && !s.metadata.replacement_required && !s.metadata.replacement_payload && !s.metadata.creation_payload
     && s.local_session_id !== activeId() && !inFlight.has(s.local_session_id)
     && now - (_lastReconcileAt.get(s.local_session_id) ?? -Infinity) >= RECONCILE_MIN_INTERVAL_MS)
     .slice(0, RECONCILE_MAX_SESSIONS);
@@ -617,7 +618,8 @@ async function _reconcileSessions(sessions: LocalKnowledgeSession[], attempted =
 async function _finalizeStop(session: LocalKnowledgeSession, finalMs: number): Promise<void> {
   const { syncMode, isOnline } = get(recorderStore);
   const id = session.local_session_id;
-  const pending = !!session.knowledge_session_id && syncMode !== 'local' && !session.metadata.audio_write_failed;
+  const pending = (!!session.knowledge_session_id || (session.metadata.deferred_visit === true && isAuthenticated()))
+    && syncMode !== 'local' && !session.metadata.send_on_gesture && !session.metadata.audio_write_failed;
   const stopped: LocalKnowledgeSession = {
     ...session, status: 'stopped_local', ended_at: new Date().toISOString(), duration_ms: finalMs,
     metadata: { ...session.metadata, backend_stopped: false, backend_stop_pending: pending },
@@ -735,7 +737,8 @@ export const recorderStore = {
       const now        = new Date().toISOString();
       const online     = get(recorderStore).isOnline;
       const authed     = isAuthenticated();
-      const shouldSync = authed && online;
+      const deferredVisit = !params.knowledge_session_id && (!!params.visit || params.session_type === 'field_visit');
+      const shouldSync = authed && online && !deferredVisit;
       // Default ON for solo Dictaphone Mode (session_type 'voice_note') on iOS
       // only — Voice Processing I/O's AGC locks onto one dominant voice, the
       // opposite of what multi-speaker Interview capture needs. User-visible
@@ -751,7 +754,52 @@ export const recorderStore = {
         },
       } : {};
 
+      // Recorder geolocation is the source of truth at Start time — it always
+      // wins over any location previously entered in the app for a planned session.
+      const geoLat   = params.geo_lat ?? null;
+      const geoLng   = params.geo_lng ?? null;
+      const surface  = params.recorder_surface
+        ?? (params.knowledge_session_id ? 'existing_session_form'
+            : params.session_type === 'voice_note' ? 'record_now' : 'new_session_form');
+      const metadataJson = {
+        ...visitMetadata,
+        recorder_surface: surface,
+        // Capture profile (two-level schema per §3.C of the start-contract)
+        // capture_profile: top-level audio source for the session
+        // capture_profile_id: UI profile that was selected (for analytics/context)
+        capture_profile:    params.audio_source ?? 'microphone_only',
+        capture_profile_id: params.capture_profile_id ?? null,
+        // ── TEMPORARY — compatibility keys per contract §6 ─────────────────
+        // remote_participants, companion_recommended, companion_required_for_remote_audio
+        // are free JSON keys until the backend promotes them to first-class fields.
+        // See docs/eigen-recorder-companion-session-start-contract.md §6:
+        //   "À terme, remote_participants et capture_profile doivent devenir des champs
+        //    de contrat de première classe plutôt que des clés JSON libres."
+        // Replace with typed API fields once the backend schema is updated.
+        // ──────────────────────────────────────────────────────────────────
+        remote_participants:            params.remote_participants ?? null,
+        companion_recommended:          params.audio_source !== 'microphone_only',
+        companion_required_for_remote_audio: params.remote_participants === true,
+        capture_routing: {
+          knowledge_intent: params.knowledge_intent
+            ?? (params.session_type === 'voice_note'
+              ? 'personal_note' : params.project_id ? 'operate_project' : 'undecided'),
+          target_type: params.target_type
+            ?? (params.target_corpus_id ? 'corpus' : params.project_id ? 'project' : 'inbox'),
+          target_corpus_id: params.target_corpus_id ?? null,
+          thread_id: params.thread_id ?? null,
+        },
+        location_source:  geoLat !== null && geoLng !== null ? 'recorder_geolocation'
+                          : params.location_label ? 'manual_entry' : 'unavailable',
+      };
       const draft: LocalKnowledgeSession = {
+        capture_options: {
+          geo_lat: geoLat, geo_lng: geoLng, interaction_subtype: params.interaction_subtype ?? null,
+          business_context: params.business_context ?? null, workspace_id: params.workspace_id ?? null,
+          project_id: params.project_id ?? null, target_corpus_id: params.target_corpus_id ?? null,
+          knowledge_intent: metadataJson.capture_routing.knowledge_intent,
+          target_type: metadataJson.capture_routing.target_type,
+        },
         local_session_id:     generateLocalId(),
         remote_session_id:    null,
         knowledge_session_id: params.knowledge_session_id ?? null,
@@ -772,7 +820,8 @@ export const recorderStore = {
         duration_ms:          0,
         status:               'draft',
         metadata: {
-          ...visitMetadata,
+          ...metadataJson,
+          ...(deferredVisit ? { deferred_visit: true } : {}),
           recorded_offline: !shouldSync,
           device_name:      navigator?.platform ?? 'unknown',
           browser:          getBrowserName(),
@@ -783,45 +832,6 @@ export const recorderStore = {
 
       if (shouldSync) {
         let knowledgeSessionId = params.knowledge_session_id ?? null;
-
-        // Recorder geolocation is the source of truth at Start time — it always
-        // wins over any location previously entered in the app for a planned session.
-        const geoLat   = params.geo_lat ?? null;
-        const geoLng   = params.geo_lng ?? null;
-        const surface  = params.recorder_surface
-          ?? (knowledgeSessionId ? 'existing_session_form'
-              : draft.session_type === 'voice_note' ? 'record_now' : 'new_session_form');
-        const metadataJson = {
-          ...visitMetadata,
-          recorder_surface: surface,
-          // Capture profile (two-level schema per §3.C of the start-contract)
-          // capture_profile: top-level audio source for the session
-          // capture_profile_id: UI profile that was selected (for analytics/context)
-          capture_profile:    params.audio_source ?? 'microphone_only',
-          capture_profile_id: params.capture_profile_id ?? null,
-          // ── TEMPORARY — compatibility keys per contract §6 ─────────────────
-          // remote_participants, companion_recommended, companion_required_for_remote_audio
-          // are free JSON keys until the backend promotes them to first-class fields.
-          // See docs/eigen-recorder-companion-session-start-contract.md §6:
-          //   "À terme, remote_participants et capture_profile doivent devenir des champs
-          //    de contrat de première classe plutôt que des clés JSON libres."
-          // Replace with typed API fields once the backend schema is updated.
-          // ──────────────────────────────────────────────────────────────────
-          remote_participants:            params.remote_participants ?? null,
-          companion_recommended:          params.audio_source !== 'microphone_only',
-          companion_required_for_remote_audio: params.remote_participants === true,
-          capture_routing: {
-            knowledge_intent: params.knowledge_intent
-              ?? (draft.session_type === 'voice_note'
-                ? 'personal_note' : params.project_id ? 'operate_project' : 'undecided'),
-            target_type: params.target_type
-              ?? (params.target_corpus_id ? 'corpus' : params.project_id ? 'project' : 'inbox'),
-            target_corpus_id: params.target_corpus_id ?? null,
-            thread_id: params.thread_id ?? null,
-          },
-          location_source:  geoLat !== null && geoLng !== null ? 'recorder_geolocation'
-                            : draft.location_label ? 'manual_entry' : 'unavailable',
-        };
 
         try {
           let roomId: string | null = null;
@@ -880,7 +890,7 @@ export const recorderStore = {
               device_id:            deviceRes.id,
               mode:                 'online',
               status:               'ready',
-              metadata: { ...draft.metadata, recorded_offline: false, ...metadataJson },
+              metadata: draft.metadata,
             };
             await offlineStorage.saveSession(withDevice);
 
@@ -934,7 +944,7 @@ export const recorderStore = {
               device_id:            deviceRes.id,
               mode:                 'online',
               status:               'ready',
-              metadata: { ...draft.metadata, recorded_offline: false, ...metadataJson },
+              metadata: draft.metadata,
             };
             await offlineStorage.saveSession(withDevice);
 
@@ -959,7 +969,9 @@ export const recorderStore = {
 
       const ready = { ...draft, status: 'ready' as const };
       await offlineStorage.saveSession(ready);
-      transition('ready', { currentSession: ready, chunks: [], elapsedMs: 0, totalSizeBytes: 0, voiceProcessingEnabled: defaultVoiceProcessing });
+      transition('ready', { currentSession: ready,
+        ...(deferredVisit ? { syncMode: getUser() ? 'stream' : 'local' } : {}),
+        chunks: [], elapsedMs: 0, totalSizeBytes: 0, voiceProcessingEnabled: defaultVoiceProcessing });
       return ready.local_session_id;
 
     } finally {
@@ -1039,10 +1051,11 @@ export const recorderStore = {
   // ── Recording controls ────────────────────────────────────
 
   async startRecording(): Promise<void> {
-    const { currentSession, state, chunkDurationMs, syncMode, isOnline, voiceProcessingEnabled } = get(recorderStore);
+    const { currentSession, state, chunkDurationMs: configuredMs, syncMode, isOnline, voiceProcessingEnabled } = get(recorderStore);
     if (!currentSession) return;
     if (state !== 'ready') return;
 
+    const chunkDurationMs = currentSession.metadata.deferred_visit ? 30_000 : configuredMs;
     const ksId  = currentSession.knowledge_session_id;
     const devId = currentSession.device_id;
 
@@ -1177,6 +1190,11 @@ export const recorderStore = {
     const updatedSession: LocalKnowledgeSession = {
       ...currentSession,
       started_at: currentSession.started_at ?? now,
+      metadata: {
+        ...currentSession.metadata,
+        chunk_duration_ms: chunkDurationMs,
+        ...(currentSession.metadata.deferred_visit && syncMode === 'local' && getUser() ? { send_on_gesture: true } : {}),
+      },
       status:     'recording_offline',
     };
     await offlineStorage.saveSession(updatedSession);
@@ -1413,7 +1431,7 @@ export const recorderStore = {
       await _reconcileSessions(all, attempted);
       for (const s of all) {
         const id = s.local_session_id;
-        if (id === activeId() || attempted.has(id) || inFlight.has(id) || s.metadata.replacement_required) continue;
+        if (id === activeId() || attempted.has(id) || inFlight.has(id) || s.metadata.send_on_gesture || s.metadata.replacement_required) continue;
         if (s.knowledge_session_id) {
           if (!canRetry(s)) continue;
         } else if (!isSessionSyncable(s, (await offlineStorage.getSessionStats(id)).chunkCount)) continue;

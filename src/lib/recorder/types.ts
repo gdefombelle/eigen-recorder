@@ -158,6 +158,9 @@ export type RecorderState =
   | 'error';
 
 export interface SessionMetadata {
+  deferred_visit?: boolean;
+  send_on_gesture?: boolean;
+  creation_payload?: string;
   replacement_required?: boolean;
   replacement_reason?: 'cancelled' | 'partial' | 'closed' | 'forbidden' | 'not_found' | 'refused';
   replacement_payload?: string;
@@ -176,6 +179,9 @@ export interface SessionMetadata {
 }
 
 export interface LocalKnowledgeSession {
+  capture_options?: Pick<CreateSessionParams,
+    'geo_lat' | 'geo_lng' | 'interaction_subtype' | 'business_context' | 'project_id' |
+    'workspace_id' | 'target_corpus_id' | 'knowledge_intent' | 'target_type'>;
   local_session_id:     string;
   remote_session_id:    string | null;  // kept for backward compat (mock sync)
   knowledge_session_id: string | null;  // canonical EigenVertex backend ID
