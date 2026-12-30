@@ -5,7 +5,7 @@
 //
 //   syncMode='stream' + ksId + devId + online
 //     → PcmCapture (AudioWorklet, mono 16 kHz) + LiveStreamClient (WebSocket PCM16)
-//     → no local WebM chunks; all audio streamed to EigenVertex in realtime
+//     → local backup in parallel with realtime audio streaming
 //
 //   syncMode='local' (or stream without backend context)
 //     → AudioRecorder (web MediaRecorder, WebM) or NativeAudioRecorder (iOS)
@@ -29,11 +29,12 @@ import { LiveStreamClient } from './liveStreamClient';
 import { StreamBackup } from './streamBackup';
 import { offlineStorage } from './offlineStorage';
 import { repairSessions } from './sessionRepair';
-import { needsUpload } from './types';
+import { needsUpload, outstandingAudio } from './types';
+import { importNativeChunks, restoreNativeAudio } from './nativeChunks';
 import { chunkQueue } from './chunkQueue';
 import { mockRecorderApi } from './mockRecorderApi';
 import { generateLocalId, getBrowserName } from './utils';
-import { isNative } from '$lib/platform';
+import { isNative, isIOS } from '$lib/platform';
 import { getAudioEngine } from './audioEngine';
 import {
   type StartNowPayload,
@@ -207,11 +208,15 @@ function displayStoredChunk(meta: AudioChunkMetadata) {
   });
 }
 
+function audioLost(session: LocalKnowledgeSession) {
+  return !!(session.metadata.audio_write_failed || session.metadata.audio_missing);
+}
+
 // This predicate is for explicit user gestures. Automatic retries additionally require consent.
 export function isSessionSyncable(session: LocalKnowledgeSession, chunkCount: number, missingCount = chunkCount): boolean {
-  return !session.metadata.audio_write_failed && !session.metadata.audio_missing
+  return !session.metadata.storage_write_failed && !unsavedStops.has(session.local_session_id)
     && ['recording_offline', 'paused', 'stopped_local', 'mock_uploading', 'error'].includes(session.status)
-    && chunkCount > 0 && (!session.knowledge_session_id || missingCount > 0 || canRetry(session) || !!session.metadata.replacement_required);
+    && chunkCount > 0 && (!session.knowledge_session_id || missingCount > 0 || canRetry(session) || audioLost(session) || !!session.metadata.replacement_required);
 }
 
 // ── Stop-with-retry helper ─────────────────────────────────────
@@ -294,6 +299,7 @@ type ServerEnd = Awaited<ReturnType<typeof getKnowledgeSessionServerState>>;
 type Delivery = { synced: boolean; error?: string };
 type DeliveryOptions = { manual?: boolean; stopping?: boolean; server?: ServerEnd; refusal?: ApiError; remoteId?: string };
 const inFlight = new Map<string, Promise<Delivery>>();
+const unsavedStops = new Map<string, LocalKnowledgeSession>();
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retrying = false;
 let startupRepair: Promise<void> | undefined;
@@ -306,12 +312,13 @@ function activeId() {
 
 function canRetry(s: LocalKnowledgeSession) {
   return s.status === 'stopped_local' && s.metadata.backend_stop_pending === true
-    && !s.metadata.send_on_gesture && !s.metadata.replacement_required && !s.metadata.audio_missing && !s.metadata.audio_write_failed;
+    && !s.metadata.send_on_gesture && !s.metadata.replacement_required && !audioLost(s) && !unsavedStops.has(s.local_session_id);
 }
 
 function showSession(session: LocalKnowledgeSession, chunks?: AudioChunkMetadata[]) {
   update(s => s.currentSession?.local_session_id !== session.local_session_id ? s : {
     ...s, currentSession: session, chunks: chunks ?? s.chunks,
+    totalSizeBytes: chunks?.reduce((sum, c) => sum + c.size_bytes, 0) ?? s.totalSizeBytes,
     state: session.status === 'synced' ? 'synced' : 'stopped_local',
     elapsedMs: session.duration_ms, micLevel: 0, liveStreamState: 'idle', savingStep: null, errorMessage: null,
   });
@@ -319,12 +326,12 @@ function showSession(session: LocalKnowledgeSession, chunks?: AudioChunkMetadata
 
 async function _applySynced(id: string, ended?: ServerEnd): Promise<boolean> {
   const stored = await offlineStorage.getSession(id);
-  if (!stored || stored.status !== 'stopped_local' || stored.metadata.audio_write_failed
+  if (!stored || stored.status !== 'stopped_local' || (audioLost(stored) && !stored.metadata.audio_incomplete)
     || stored.metadata.server_partial || stored.metadata.replacement_required) return false;
   const chunks = await offlineStorage.getChunksMeta(id);
-  if (chunks.some(needsUpload)) return false;
-  if (stored.metadata.created_from_chunks && !chunks.some(c => c.status === 'uploaded')) return false;
-  const { backend_stop_issue: _issue, audio_missing: _missing, ...metadata } = stored.metadata;
+  if (chunks.some(c => outstandingAudio(stored, c))) return false;
+  if ((stored.metadata.created_from_chunks || stored.metadata.audio_incomplete) && !chunks.some(c => c.status === 'uploaded')) return false;
+  const { backend_stop_issue: _issue, audio_missing: _missing, audio_write_failed: _write, ...metadata } = stored.metadata;
   const synced: LocalKnowledgeSession = {
     ...stored, status: 'synced', ended_at: stored.ended_at ?? ended?.ended_at ?? null,
     remote_session_id: stored.knowledge_session_id,
@@ -402,7 +409,9 @@ function offlinePayload(session: LocalKnowledgeSession): StartNowPayload {
   const target_type = options?.target_type ?? 'inbox';
   const { backend_stop_issue: _issue, backend_stop_pending: _pending, replacement_required: _required,
     replacement_reason: _reason, replacement_payload: _body, replaced_session_id: _old, creation_payload: _creation,
-    send_on_gesture: _manual, deferred_visit: _visit, server_partial: _partial, ...metadata } = session.metadata;
+    send_on_gesture: _manual, deferred_visit: _visit, server_partial: _partial,
+    audio_missing: _missing, audio_write_failed: _write, omitted_chunk_indexes: _omitted,
+    native_failed_indexes: _indexes, native_capture: _native, native_write_failed: _disk, ...metadata } = session.metadata;
   return {
     ...options,
     title: session.title,
@@ -421,6 +430,34 @@ function offlinePayload(session: LocalKnowledgeSession): StartNowPayload {
   };
 }
 
+// Do not retain audio in memory during the preflight. If a normal send
+// discovers a missing blob it must stop and wait for an informed gesture.
+async function localAudio(s: LocalKnowledgeSession, chunk: AudioChunkMetadata) {
+  let blob = await offlineStorage.getChunkBlob(chunk.local_chunk_id);
+  if (!blob?.size && !s.metadata.stream_capture && isNative() && isIOS()) {
+    await importNativeChunks(s.local_session_id, { index: chunk.chunk_index, restoreMissing: true })
+      .catch(() => undefined);
+    blob = await offlineStorage.getChunkBlob(chunk.local_chunk_id);
+  }
+  return blob?.size ? blob : undefined;
+}
+
+async function selectRemainingAudio(s: LocalKnowledgeSession, replace: boolean) {
+  const omitted: number[] = [];
+  let available = false;
+  for (const chunk of await offlineStorage.getChunksMeta(s.local_session_id)) {
+    if (!replace && chunk.status === 'uploaded') available = true;
+    else if (replace || needsUpload(chunk)) {
+      if (await localAudio(s, chunk)) available = true;
+      else omitted.push(chunk.chunk_index);
+    }
+  }
+  if (!available) throw new MissingAudio('No local audio to send');
+  const remaining = { ...s, metadata: { ...s.metadata, audio_incomplete: true, omitted_chunk_indexes: omitted } };
+  await offlineStorage.saveSession(remaining);
+  return remaining;
+}
+
 async function prepareDelivery(session: LocalKnowledgeSession, needsDevice: boolean, replace = false) {
   let s = session;
   const created = !s.knowledge_session_id || replace;
@@ -428,7 +465,13 @@ async function prepareDelivery(session: LocalKnowledgeSession, needsDevice: bool
     const id = s.local_session_id;
     const previous = s.knowledge_session_id;
     const source = await offlineStorage.getChunksMeta(id);
-    if (!source.some(c => replace || needsUpload(c))) throw new MissingAudio('No local audio to send');
+    const sending = source.filter(c => replace || needsUpload(c));
+    if (!sending.length) throw new MissingAudio('No local audio to send');
+    if (!s.metadata.audio_incomplete) {
+      for (const c of sending) {
+        if (!await localAudio(s, c)) throw new MissingAudio('Missing local audio');
+      }
+    }
     // Read the E1 replacement snapshot too. Neither a lost response nor an
     // edit between attempts may change the request associated with this key.
     const { creation_payload, replacement_payload, replacement_required, replacement_reason, ...metadata } = s.metadata;
@@ -461,8 +504,8 @@ async function prepareDelivery(session: LocalKnowledgeSession, needsDevice: bool
 async function sendMissing(session: LocalKnowledgeSession) {
   const id = session.local_session_id;
   const chunks = await offlineStorage.getChunksMeta(id);
-  for (const chunk of chunks.filter(needsUpload).sort((a, b) => a.chunk_index - b.chunk_index)) {
-    const blob = await offlineStorage.getChunkBlob(chunk.local_chunk_id);
+  for (const chunk of chunks.filter(c => outstandingAudio(session, c)).sort((a, b) => a.chunk_index - b.chunk_index)) {
+    const blob = await localAudio(session, chunk);
     if (!blob) throw new MissingAudio('Missing local audio');
     if (!get(recorderStore).isOnline) throw new Error('Offline');
     await uploadAudioChunk({
@@ -477,7 +520,7 @@ async function sendMissing(session: LocalKnowledgeSession) {
         ? { ...c, status: 'uploaded' as const, uploaded_at: at } : c),
     });
   }
-  if ((await offlineStorage.getChunksMeta(id)).some(needsUpload)) throw new Error('Incomplete audio');
+  if ((await offlineStorage.getChunksMeta(id)).some(c => outstandingAudio(session, c))) throw new Error('Incomplete audio');
 }
 
 // Keep the lock until the actual work is done. Only the wait for the UI is bounded.
@@ -497,7 +540,7 @@ function deliver(id: string, options: DeliveryOptions = {}): Promise<Delivery> {
     let step = 'create session';
     try {
       await startupRepair;
-      const s = await offlineStorage.getSession(id);
+      let s = await offlineStorage.getSession(id);
       if (!s || s.status === 'synced' || s.status === 'mock_synced') return { synced: !!s };
       if (options.stopping && s.metadata.replacement_reason === 'stream_incomplete') {
         step = 'stop session';
@@ -507,8 +550,12 @@ function deliver(id: string, options: DeliveryOptions = {}): Promise<Delivery> {
         showSession(s);
         return { synced: false };
       }
-      if ((!options.manual && s.metadata.send_on_gesture) || (!options.stopping && activeId() === id) || s.metadata.audio_write_failed || s.metadata.audio_missing) {
+      if (unsavedStops.has(id) || (!options.manual && s.metadata.send_on_gesture) || (!options.stopping && activeId() === id)) {
         return { synced: false };
+      }
+      if (audioLost(s)) {
+        if (!options.manual) return { synced: false };
+        s = await tryRestore(s);
       }
       // A late preflight response for the old id cannot affect its replacement.
       if (options.remoteId && options.remoteId !== s.knowledge_session_id) return { synced: false };
@@ -528,7 +575,8 @@ function deliver(id: string, options: DeliveryOptions = {}): Promise<Delivery> {
         try {
           if (refusal && !replace) throw refusal;
           step = 'create session';
-          const session = await prepareDelivery(s, missing, replace);
+          const source = audioLost(s) ? await selectRemainingAudio(s, replace) : s;
+          const session = await prepareDelivery(source, missing, replace);
           step = 'upload audio';
           await sendMissing(session);
           if (!ended) {
@@ -573,7 +621,7 @@ async function _reconcileSessions(sessions: LocalKnowledgeSession[], attempted =
   let changed = 0;
   const now = Date.now();
   const candidates = sessions.filter(s => s.status === 'stopped_local' && s.knowledge_session_id
-    && !s.metadata.audio_missing && !s.metadata.audio_write_failed
+    && !audioLost(s) && !unsavedStops.has(s.local_session_id)
     && !s.metadata.send_on_gesture && !s.metadata.replacement_required && !s.metadata.replacement_payload && !s.metadata.creation_payload
     && s.local_session_id !== activeId() && !inFlight.has(s.local_session_id)
     && now - (_lastReconcileAt.get(s.local_session_id) ?? -Infinity) >= RECONCILE_MIN_INTERVAL_MS)
@@ -603,23 +651,80 @@ async function _reconcileSessions(sessions: LocalKnowledgeSession[], attempted =
   return changed;
 }
 
+// The native directory and IndexedDB fail independently. Do not retry an
+// upload until the disk copy accounts for the complete recording again.
+const restoring = new Map<string, Promise<LocalKnowledgeSession>>();
+function tryRestore(session: LocalKnowledgeSession) {
+  const id = session.local_session_id;
+  if (!audioLost(session) || session.metadata.stream_capture || !isNative() || !isIOS()) return Promise.resolve(session);
+  const running = restoring.get(id);
+  if (running) return running;
+  const work = (async () => {
+    const restored = await restoreNativeAudio(session);
+    if (restored !== session) await offlineStorage.saveSession(restored);
+    showSession(restored, await offlineStorage.getChunksMeta(id));
+    return restored;
+  })().catch(() => session).finally(() => restoring.delete(id));
+  restoring.set(id, work);
+  return work;
+}
+
+function holdStop(stopped: LocalKnowledgeSession) {
+  const visible = { ...stopped, metadata: { ...stopped.metadata, storage_write_failed: true } };
+  unsavedStops.set(stopped.local_session_id, visible);
+  showSession(visible);
+}
+
+let savingStops: Promise<void> | undefined;
+function retryUnsavedStops() {
+  if (savingStops) return savingStops;
+  savingStops = (async () => {
+    for (const [id, session] of unsavedStops) {
+      try {
+        // Deleting a session while storage was full must not resurrect it.
+        if (await offlineStorage.getSession(id)) {
+          const { storage_write_failed, ...metadata } = session.metadata;
+          const saved = { ...session, metadata };
+          await offlineStorage.saveSession(saved);
+          unsavedStops.delete(id);
+          showSession(saved);
+        } else unsavedStops.delete(id);
+      } catch {
+        // Keep the warning and retry on the next foreground event.
+      }
+    }
+  })().finally(() => { savingStops = undefined; });
+  return savingStops;
+}
+
 async function _finalizeStop(session: LocalKnowledgeSession, finalMs: number): Promise<void> {
   const { syncMode, isOnline } = get(recorderStore);
   const id = session.local_session_id;
   const partial = session.metadata.replacement_reason === 'stream_incomplete';
   const pending = !partial && (!!session.knowledge_session_id || (session.metadata.deferred_visit === true && isAuthenticated()))
-    && syncMode !== 'local' && !session.metadata.send_on_gesture && !session.metadata.audio_write_failed;
-  const stopped: LocalKnowledgeSession = {
+    && syncMode !== 'local' && !session.metadata.send_on_gesture;
+  let stopped: LocalKnowledgeSession = {
     ...session, status: 'stopped_local', ended_at: new Date().toISOString(), duration_ms: finalMs,
     metadata: { ...session.metadata, backend_stopped: false, backend_stop_pending: pending },
   };
   // Persist the finished local recording before the first network call, even when online.
-  await offlineStorage.saveSession(stopped);
+  if (audioLost(stopped) && !partial && isNative() && isIOS()) {
+    stopped = await restoreNativeAudio(stopped).catch(() => stopped);
+    const chunks = await offlineStorage.getChunksMeta(id);
+    update(s => s.currentSession?.local_session_id === id ? { ...s, chunks,
+      totalSizeBytes: chunks.reduce((sum, c) => sum + c.size_bytes, 0) } : s);
+  }
+  try {
+    await offlineStorage.saveSession(stopped);
+  } catch {
+    holdStop(stopped);
+    return;
+  }
   if (partial && isOnline && stopped.knowledge_session_id) {
     await deliver(id, { stopping: true });
     return;
   }
-  if (!pending) { showSession(stopped); return; }
+  if (!pending || audioLost(stopped)) { showSession(stopped); return; }
   if (!isOnline) { await recordIssue(id, new Error('Offline')); return; }
   update(s => s.currentSession?.local_session_id === id ? { ...s, savingStep: 'uploading' } : s);
   await deliver(id, { stopping: true });
@@ -678,7 +783,7 @@ export const recorderStore = {
       // separate here because this module's concern (pending local sessions)
       // is unrelated to that one's (token freshness).
       const onForeground = () => {
-        void recorderStore.autoSyncPending();
+        void retryUnsavedStops().then(() => recorderStore.autoSyncPending());
         void attachmentsQueueCall((q) => q.kick());
       };
       if (isNative()) {
@@ -974,9 +1079,12 @@ export const recorderStore = {
 
   async loadSession(localSessionId: string): Promise<void> {
     await startupRepair;
-    const session = await offlineStorage.getSession(localSessionId);
+    let session = unsavedStops.get(localSessionId) ?? await offlineStorage.getSession(localSessionId);
     if (!session) throw new Error(`Session not found: ${localSessionId}`);
 
+    if (session.status === 'stopped_local' && !inFlight.has(localSessionId) && !unsavedStops.has(localSessionId)) {
+      session = await tryRestore(session);
+    }
     const chunks = await offlineStorage.getChunksMeta(localSessionId);
     const totalSizeBytes = chunks.reduce((acc, c) => acc + c.size_bytes, 0);
 
@@ -1310,7 +1418,7 @@ export const recorderStore = {
 
   async mockUpload(sessionId?: string): Promise<boolean> {
     const id = sessionId ?? get(recorderStore).currentSession?.local_session_id;
-    if (!id || id === activeId()) return false;
+    if (!id || id === activeId() || unsavedStops.has(id)) return false;
     const displayed = get(recorderStore).currentSession;
     if (displayed?.local_session_id === id) transition('mock_uploading');
     const result = await deliver(id, { manual: true });
@@ -1336,10 +1444,16 @@ export const recorderStore = {
       await startupRepair;
       const all = await offlineStorage.getAllSessions();
       const attempted = new Set<string>();
+      for (const [i, s] of all.entries()) {
+        const id = s.local_session_id;
+        if (s.status === 'stopped_local' && audioLost(s) && id !== activeId() && !inFlight.has(id) && !unsavedStops.has(id)) {
+          all[i] = await tryRestore(s);
+        }
+      }
       await _reconcileSessions(all, attempted);
       for (const s of all) {
         const id = s.local_session_id;
-        if (id === activeId() || attempted.has(id) || inFlight.has(id) || s.metadata.send_on_gesture || s.metadata.replacement_required) continue;
+        if (audioLost(s) || unsavedStops.has(id) || id === activeId() || attempted.has(id) || inFlight.has(id) || s.metadata.send_on_gesture || s.metadata.replacement_required) continue;
         if (s.knowledge_session_id) {
           if (!canRetry(s)) continue;
         } else if (!isSessionSyncable(s, (await offlineStorage.getSessionStats(id)).chunkCount)) continue;

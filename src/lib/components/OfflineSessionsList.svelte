@@ -10,6 +10,7 @@
   import type { LocalKnowledgeSession } from '$lib/recorder/types';
   import { formatDuration, formatBytes, formatDate } from '$lib/recorder/utils';
   import ShareAudioButton from './ShareAudioButton.svelte';
+  import { hasAudioLoss } from './uploadQueueStatus.logic';
   import SessionPlayer from './SessionPlayer.svelte';
   import { openFinalizedSession, openLiveRoom, shareSessionContent } from '$lib/recorder/liveRoom';
   import PostSessionArtifactsPanel from './PostSessionArtifactsPanel.svelte';
@@ -217,6 +218,7 @@
       syncProgress: (i: number, n: number) => `Synchronisation ${i}/${n}…`,
       syncSignIn: 'Se connecter pour synchroniser', syncOffline: 'Hors ligne', 
       syncOk: (n: number) => `${n} session${n > 1 ? 's' : ''} synchronisée${n > 1 ? 's' : ''}.`,
+      syncPartial: (n: number, partial: number) => `${n} sessions synchronisées, dont ${partial} avec un audio incomplet.`,
       syncFail: (n: number, msg: string) => `${n} échec${n > 1 ? 's' : ''} : ${msg}`,
       st: { draft: 'Brouillon', ready: 'Prête', local: 'Local', paused: 'En pause', synced: 'Envoyée', sending: 'Envoi…', error: 'Erreur' },
       err: 'Erreur',
@@ -234,6 +236,7 @@
       syncProgress: (i: number, n: number) => `Syncing ${i}/${n}…`,
       syncSignIn: 'Sign in to sync', syncOffline: 'Offline',
       syncOk: (n: number) => `${n} session${n > 1 ? 's' : ''} synced.`,
+      syncPartial: (n: number, partial: number) => `${n} sessions sent, including ${partial} with incomplete audio.`,
       syncFail: (n: number, msg: string) => `${n} failed: ${msg}`,
       st: { draft: 'Draft', ready: 'Ready', local: 'Local', paused: 'Paused', synced: 'Synced', sending: 'Sending…', error: 'Error' },
       err: 'Error',
@@ -269,19 +272,26 @@
     if (!authed) { goto('/auth?next=/recorder/offline'); return; }
     if (!online) return;
     syncIsError = false;
-    let ok = 0, fail = 0, lastErr = '';
+    const sent = new Set<string>();
+    let fail = 0, lastErr = '';
     for (let i = 0; i < targets.length; i++) {
       const id = targets[i].local_session_id;
       syncStatus  = S.syncProgress(i + 1, targets.length);
       syncingIds  = new Set([id]);
       const err = await syncOne(id);
-      if (err) { fail++; lastErr = err; } else { ok++; }
+      if (err) { fail++; lastErr = err; } else { sent.add(id); }
     }
     syncingIds = new Set();
-    syncIsError = fail > 0;
-    syncStatus  = fail > 0 ? S.syncFail(fail, lastErr) : S.syncOk(ok);
     if (selectMode) exitSelectMode();
     await load();
+    // A native retry may have recovered the missing file. Report the persisted result.
+    const partial = sessions.filter(s => sent.has(s.local_session_id) && hasAudioLoss(s.metadata)).length;
+    const messages: string[] = [];
+    if (fail) messages.push(S.syncFail(fail, lastErr));
+    if (partial) messages.push(sent.size === 1 ? trRec.sentIncomplete : S.syncPartial(sent.size, partial));
+    else if (!fail) messages.push(S.syncOk(sent.size));
+    syncIsError = fail > 0;
+    syncStatus = messages.join(' ');
   }
 
   function syncFromMenu(session: LocalKnowledgeSession, e: MouseEvent) {
@@ -327,7 +337,11 @@
     await load();
   }
 
-  function statusBadge(status: string): { cls: string; label: string } {
+  function statusBadge(session: LocalKnowledgeSession): { cls: string; label: string } {
+    const status = session.metadata.replacement_required ? 'stopped_local' : session.status;
+    if ((status === 'synced' || status === 'mock_synced') && hasAudioLoss(session.metadata)) {
+      return { cls: 'badge-orange', label: trRec.sentIncomplete };
+    }
     // 'recording_offline' persists on sessions whose recording ended without the
     // final status write; for the user the audio is simply saved locally → "Local".
     const map: Record<string, { cls: string; label: string }> = {
@@ -394,7 +408,8 @@
     <div class="list">
       {#each sessions as session (session.local_session_id)}
         {@const stats = statsBySession[session.local_session_id] ?? { chunkCount: 0, totalBytes: 0, missingCount: 0 }}
-        {@const badge = statusBadge(session.metadata.replacement_required ? 'stopped_local' : session.status)}
+        {@const badge = statusBadge(session)}
+        {@const audioLoss = hasAudioLoss(session.metadata)}
         {@const isSelected = selected.has(session.local_session_id)}
 
         <div
@@ -434,10 +449,10 @@
 
           <!-- Title -->
           <div class="card-title">{session.title}</div>
-          {#if session.metadata.audio_write_failed}
-            <small>{trRec.audioWriteFailed}</small>
-          {:else if session.metadata.audio_missing}
-            <small>{trRec.audioMissing}</small>
+          {#if audioLoss}
+            {#if session.status !== 'synced' && session.status !== 'mock_synced'}
+              <small>{session.metadata.audio_write_failed ? trRec.audioWriteFailed : trRec.audioMissing}</small>
+            {/if}
           {:else if session.metadata.replacement_reason}
             <small>{trRec.replacementReason(session.metadata.replacement_reason)}</small>
           {:else if stats.missingCount && session.metadata.backend_stop_pending}
@@ -545,7 +560,13 @@
                         <svg width="13" height="13" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <path d="M7.5 11.5V3M4 6.5l3.5-3.5L11 6.5M2.5 12.5h10"/>
                         </svg>
-                        {!authed ? S.syncSignIn : session.metadata.replacement_required ? trRec.sendAudio : S.sync}
+                        {#if !authed}
+                          {S.syncSignIn}
+                        {:else if audioLoss}
+                          {trRec.sendRemaining}
+                        {:else}
+                          {session.metadata.replacement_required ? trRec.sendAudio : S.sync}
+                        {/if}
                         {#if authed && !online}<span class="menu-hint">{S.syncOffline}</span>{/if}
                       </button>
                     {/if}
@@ -649,7 +670,13 @@
               <svg width="14" height="14" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M7.5 11.5V3M4 6.5l3.5-3.5L11 6.5M2.5 12.5h10"/>
               </svg>
-              {authed ? S.syncN(selectedSyncable.length) : S.syncSignIn}
+              {#if !authed}
+                {S.syncSignIn}
+              {:else if selectedSyncable.some(s => hasAudioLoss(s.metadata))}
+                {trRec.sendRemaining}{#if selectedSyncable.length > 1} ({selectedSyncable.length}){/if}
+              {:else}
+                {S.syncN(selectedSyncable.length)}
+              {/if}
             {/if}
           </button>
         {/if}

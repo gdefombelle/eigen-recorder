@@ -54,7 +54,7 @@ class Web extends Capture {
 }
 
 vi.mock('./offlineStorage', () => ({ offlineStorage: storage }));
-vi.mock('$lib/platform', () => ({ isNative: () => native }));
+vi.mock('$lib/platform', () => ({ isNative: () => native, isIOS: () => false }));
 vi.mock('./audioEngine', () => ({ getAudioEngine: () => native ? 'native' : 'web' }));
 vi.mock('./nativeAudioRecorder', () => ({ NativeAudioRecorder: Native }));
 vi.mock('./audioRecorder', () => ({ AudioRecorder: Web, getSupportedMimeType: () => 'audio/webm' }));

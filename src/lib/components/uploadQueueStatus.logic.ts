@@ -6,7 +6,12 @@
  * can run without a browser or Svelte runtime.
  */
 
-import { needsUpload, type AudioChunkMetadata } from '$lib/recorder/types';
+import { needsUpload, type AudioChunkMetadata, type SessionMetadata } from '$lib/recorder/types';
+
+// The upload count alone cannot show whether a missing recording was sent in part.
+export function hasAudioLoss(metadata?: SessionMetadata): boolean {
+  return !!(metadata?.audio_write_failed || metadata?.audio_missing || metadata?.audio_incomplete);
+}
 
 export interface UploadQueueDerived {
   /** Chunks that were actually meant for /audio-chunks (excludes backup_only). */

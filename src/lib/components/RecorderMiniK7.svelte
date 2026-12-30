@@ -8,6 +8,7 @@
   import MicLevelMeter from './MicLevelMeter.svelte';
   import RecorderControls from './RecorderControls.svelte';
   import UploadQueueStatus from './UploadQueueStatus.svelte';
+  import { hasAudioLoss } from './uploadQueueStatus.logic';
   import OfflineBanner from './OfflineBanner.svelte';
   import { needsUpload, SESSION_TYPE_LABELS } from '$lib/recorder/types';
   import { isSafariLimited, getSupportedMimeType } from '$lib/recorder/audioRecorder';
@@ -57,6 +58,8 @@
   let streamMode = $derived(!deferredVisit && store.syncMode === 'stream');
   let isStreaming = $derived(isRecording && streamMode && store.liveStreamState !== 'idle');
   let missingCount = $derived(store.chunks.filter(needsUpload).length);
+  let audioLoss = $derived(hasAudioLoss(session?.metadata));
+  let storageFailed = $derived(session?.metadata.storage_write_failed === true);
   let canSend = $derived(session && isSessionSyncable(session, store.chunks.length, missingCount));
   let liveState = $derived(store.liveStreamState);
 
@@ -304,7 +307,7 @@
   {/if}
 
   <!-- ── Offline banner ── -->
-  {#if !store.isOnline}
+  {#if !store.isOnline && !audioLoss && !storageFailed}
     <OfflineBanner visible />
   {/if}
 
@@ -528,6 +531,7 @@
         <div class="stats-zone card">
           <UploadQueueStatus
             chunks={store.chunks}
+            {audioLoss}
             totalSizeBytes={store.totalSizeBytes}
             state={store.state}
             onMockUpload={isStopped ? handleMockUpload : null}
@@ -538,15 +542,18 @@
       {/if}
 
       <!-- Post-recording actions (in scroll zone) -->
+      {#if isStopped && storageFailed}
+        <div class="stop-warning" role="alert">{trRec.storageWriteFailed}</div>
+      {/if}
       {#if isStopped && (store.state === 'stopped_local' || session?.metadata.replacement_required)}
         <div class="post-actions animate-fade-in">
           {#if session?.metadata.audio_write_failed}
             <div class="stop-warning" role="alert">{trRec.audioWriteFailed}</div>
-          {:else if session?.metadata.audio_missing}
+          {:else if audioLoss}
             <div class="stop-warning" role="alert">{trRec.audioMissing}</div>
           {:else if session?.metadata.replacement_reason}
             <div class="stop-warning" role="alert">{trRec.replacementReason(session.metadata.replacement_reason)}</div>
-          {:else if stopPending}
+          {:else if stopPending && !storageFailed}
             <div class="stop-warning" role="status">
               <span aria-hidden="true">⚠</span>
               <div>
@@ -566,7 +573,7 @@
           {#if canSend}
             {#if authed}
               <button class="btn btn-ghost btn-full" onclick={handleMockUpload} disabled={isUploading}>
-                {isUploading ? trRec.sendingAudio : trRec.sendAudio}
+                {isUploading ? trRec.sendingAudio : audioLoss ? trRec.sendRemaining : trRec.sendAudio}
               </button>
             {:else}
               <button class="signin-sync-btn btn-full" onclick={() => goto(`/auth?next=/recorder/session/${localSessionId}`)}>
@@ -582,7 +589,11 @@
         <div class="post-actions animate-fade-in">
           <ShareAudioButton sessionId={localSessionId} chunkCount={store.chunks.length} />
           <AttachmentSyncBanner summary={attachSummary} onretry={() => attachmentQueue.retryAll(localSessionId)} />
-          <div class="synced-msg"><span class="synced-check">✓</span>{isFr ? 'Envoyé à EigenVertex' : 'Synced to EigenVertex'}{#if session?.remote_session_id} — <code>{session.remote_session_id}</code>{/if}</div>
+          {#if audioLoss}
+            <div class="stop-warning" role="status"><strong>{trRec.sentIncomplete}</strong></div>
+          {:else}
+            <div class="synced-msg"><span class="synced-check">✓</span>{isFr ? 'Envoyé à EigenVertex' : 'Synced to EigenVertex'}{#if session?.remote_session_id} — <code>{session.remote_session_id}</code>{/if}</div>
+          {/if}
           {#if session?.knowledge_session_id}
             <button class="btn btn-ghost btn-full" onclick={() => { artifactsPanelOpen = true; }}>
               <span aria-hidden="true">▤</span> Open session content

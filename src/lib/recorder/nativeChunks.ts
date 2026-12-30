@@ -1,6 +1,6 @@
 import { EigenAudio } from '$lib/plugins/eigenAudio';
 import { offlineStorage } from './offlineStorage';
-import type { AudioChunkMetadata } from './types';
+import type { AudioChunkMetadata, LocalKnowledgeSession } from './types';
 
 interface ImportOptions {
   index?: number;
@@ -42,7 +42,12 @@ async function readIntoStorage(id: string, options: ImportOptions): Promise<Impo
     result.endMs = Math.max(result.endMs, endMs);
     const saved = existing.get(index);
     try {
-      if (saved && (!options.restoreMissing || await offlineStorage.getChunkBlob(saved.local_chunk_id))) continue;
+      if (saved) {
+        if (!options.restoreMissing) continue;
+        const blob = await offlineStorage.getChunkBlob(saved.local_chunk_id);
+        if (blob?.size && blob.size === saved.size_bytes) continue;
+        if (saved.size_bytes !== file.sizeBytes) throw new Error('Native chunk size changed');
+      }
       const { base64 } = await EigenAudio.readChunk({ sessionId: id, index });
       const bytes = Uint8Array.from(atob(base64), ch => ch.charCodeAt(0));
       if (!bytes.length || bytes.length !== file.sizeBytes) throw new Error('Unreadable chunk');
@@ -60,4 +65,39 @@ async function readIntoStorage(id: string, options: ImportOptions): Promise<Impo
     }
   }
   return result;
+}
+
+// Return a new record only when storage proves the whole capture is available.
+// The caller owns session writes and the decision to retry an upload.
+export async function restoreNativeAudio(session: LocalKnowledgeSession): Promise<LocalKnowledgeSession> {
+  const { local_session_id: id, metadata } = session;
+  if (metadata.stream_capture || (!metadata.audio_missing && !metadata.audio_write_failed)) return session;
+  try {
+    let added = false;
+    const { failed, endMs } = await importNativeChunks(id, {
+      restoreMissing: true, onStored: () => { added = true; },
+    });
+    // Salvage readable neighbours even when the recorder itself lost audio.
+    if (failed.length || metadata.native_write_failed || !(endMs > 0)) return session;
+    const chunks = await offlineStorage.getChunksMeta(id);
+    const expected = metadata.native_failed_indexes ?? [];
+    if (!chunks.length || expected.some(index => chunks[index]?.chunk_index !== index)) return session;
+    // E1 didn't identify failed writes. A nonempty directory alone cannot
+    // prove the last file was saved. Require a recovered row and a known end.
+    if (metadata.audio_write_failed && !expected.length && (!added || !session.duration_ms)) return session;
+
+    let duration = 0;
+    for (const [index, chunk] of chunks.entries()) {
+      if (chunk.chunk_index !== index || chunk.status === 'backup_only') return session;
+      const blob = await offlineStorage.getChunkBlob(chunk.local_chunk_id);
+      if (!blob?.size || blob.size !== chunk.size_bytes) return session;
+      duration = Math.max(duration, chunk.end_ms);
+    }
+    if (duration < session.duration_ms || duration <= 0) return session;
+    const { audio_missing, audio_write_failed, native_failed_indexes, native_write_failed, audio_incomplete, omitted_chunk_indexes, ...rest } = metadata;
+    return { ...session, duration_ms: duration, metadata: rest };
+  } catch {
+    // Bridge or storage unavailable: preserve the warning and manual-only path.
+    return session;
+  }
 }

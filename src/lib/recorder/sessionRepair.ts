@@ -1,6 +1,6 @@
 import { isIOS } from '$lib/platform';
 import { importNativeChunks } from './nativeChunks';
-import { needsUpload, type AudioChunkMetadata, type LocalKnowledgeSession } from './types';
+import { outstandingAudio, type AudioChunkMetadata, type LocalKnowledgeSession } from './types';
 import { offlineStorage } from './offlineStorage';
 
 function repairedSession(session: LocalKnowledgeSession, chunks: AudioChunkMetadata[]): LocalKnowledgeSession | undefined {
@@ -23,7 +23,7 @@ function repairedSession(session: LocalKnowledgeSession, chunks: AudioChunkMetad
   if (!chunks.length || live) return;
   if (!interrupted) {
     if (session.status !== 'synced' && session.status !== 'mock_synced') return;
-    if (!chunks.some(needsUpload)) {
+    if (!chunks.some(c => outstandingAudio(session, c))) {
       if (!session.duration_ms && duration > 0) return { ...session, duration_ms: duration };
       return;
     }

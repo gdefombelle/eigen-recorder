@@ -5,10 +5,11 @@
 
   import { t, langStore } from '$lib/i18n/index';
 
-  let { chunks, totalSizeBytes, state, onMockUpload = null, attachmentCount = 0, onattachments = null }: {
+  let { chunks, totalSizeBytes, state, audioLoss = false, onMockUpload = null, attachmentCount = 0, onattachments = null }: {
     chunks: AudioChunkMetadata[];
     totalSizeBytes: number;
     state: string;
+    audioLoss?: boolean;
     onMockUpload?: (() => void) | null;
     /** Number of attachments on this record; the stat is hidden at 0. */
     attachmentCount?: number;
@@ -39,7 +40,7 @@
         <span class="stat-key">{attachmentsLabel}</span>
       </button>
     {/if}
-    {#if !isSynced && realChunks.length > 0}
+    {#if !audioLoss && !isSynced && realChunks.length > 0}
       <div class="stat-sep">·</div>
       <div class="stat">
         <span class="stat-val">{uploaded}/{realChunks.length}</span>
@@ -48,7 +49,7 @@
     {/if}
   </div>
 
-  {#if pending > 0 && !isSynced}
+  {#if !audioLoss && pending > 0 && !isSynced}
     <div class="not-uploaded">
       <span class="warn-icon">⚠</span>
       <span>{t().recorder.audioLocal(pending)}</span>

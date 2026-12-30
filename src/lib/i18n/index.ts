@@ -94,7 +94,10 @@ const translations = {
       audioWriteFailed:  "Une partie de l’audio n’a pas pu être enregistrée sur ce téléphone.",
       audioLocal:        (n: number) => n === 1 ? "Un bloc audio reste sur ce téléphone." : n + " blocs audio restent sur ce téléphone.",
       audioPending:      "L'audio est sur ce téléphone. Il partira au retour du réseau.",
-      audioMissing:      "Une partie de l’audio est introuvable sur ce téléphone. L’envoi est suspendu.",
+      audioMissing:      "Une partie de l’audio est introuvable sur ce téléphone. L’envoi automatique est suspendu.",
+      storageWriteFailed: "Impossible de sauvegarder la fiche de cet enregistrement. Libérez de l’espace sur le téléphone. L’app réessaiera à votre retour.",
+      sendRemaining:     "Envoyer l'audio restant",
+      sentIncomplete:    "Envoyée, audio incomplet",
       replacementReason: (reason: string) => {
         if (reason === 'stream_incomplete') return "Le direct a été coupé. Le serveur n'a reçu qu'une partie. Tout l'audio est sur ce téléphone. Envoyer créera une nouvelle session.";
         return ({
@@ -354,7 +357,10 @@ const translations = {
       audioWriteFailed:  "Part of the audio could not be saved on this phone.",
       audioLocal:        (n: number) => n === 1 ? "One audio chunk is still on this phone." : n + " audio chunks are still on this phone.",
       audioPending:      "The audio is on this phone. It will be sent when you’re back online.",
-      audioMissing:      "Part of the audio is missing on this phone. Uploads are paused.",
+      audioMissing:      "Part of the audio is missing on this phone. Automatic uploads are paused.",
+      storageWriteFailed: "Couldn’t save the recording details. Free up some space on this phone. The app will try again when you return.",
+      sendRemaining:     "Send remaining audio",
+      sentIncomplete:    "Sent, audio incomplete",
       replacementReason: (reason: string) => {
         if (reason === 'stream_incomplete') return "The live stream was interrupted. The server received only part of the recording. All the audio is on this phone. Sending it will create a new session.";
         return ({

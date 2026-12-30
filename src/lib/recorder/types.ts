@@ -168,6 +168,9 @@ export interface SessionMetadata {
   replacement_reason?: 'cancelled' | 'partial' | 'closed' | 'forbidden' | 'not_found' | 'refused' | 'stream_incomplete';
   replacement_payload?: string;
   replaced_session_id?: string;
+  storage_write_failed?: boolean;
+  audio_incomplete?: boolean;
+  omitted_chunk_indexes?: number[];
   audio_missing?: boolean;
   audio_write_failed?: boolean;
   native_failed_indexes?: number[];
@@ -235,6 +238,13 @@ export interface AudioChunkMetadata {
 
 export function needsUpload(chunk: AudioChunkMetadata): boolean {
   return chunk.status !== 'uploaded' && chunk.status !== 'backup_only';
+}
+
+// Missing blobs stay unconfirmed. Only indexes explicitly omitted by the user
+// are exempt from the final check, including when re-opening an older session.
+export function outstandingAudio(session: LocalKnowledgeSession, chunk: AudioChunkMetadata): boolean {
+  return needsUpload(chunk) && !(session.metadata.audio_incomplete
+    && session.metadata.omitted_chunk_indexes?.includes(chunk.chunk_index));
 }
 
 export interface AudioChunkData {

@@ -53,6 +53,10 @@ const stop = vi.fn();
 const patchPlanned = vi.fn();
 const startPlanned = vi.fn();
 const nativeStart = vi.fn();
+const listChunks = vi.fn();
+const readChunk = vi.fn();
+let ios = false;
+let appStateChange: ((state: { isActive: boolean }) => void) | undefined;
 let authenticated = true;
 vi.mock('./offlineStorage', () => ({ offlineStorage: storage }));
 vi.mock('./knowledgeSessionApi', () => ({
@@ -77,12 +81,19 @@ vi.mock('./attachments/attachmentQueue', () => ({ attachmentQueue: { start: vi.f
 vi.mock('$lib/auth/auth', () => ({
   getUser: () => authenticated ? { token: 'test' } : null, isAuthenticated: () => authenticated, authStore: { subscribe: vi.fn() },
 }));
-vi.mock('@capacitor/app', () => ({ App: { addListener: vi.fn() } }));
+vi.mock('@capacitor/app', () => ({
+  App: {
+    addListener(event: string, handler: (state: { isActive: boolean }) => void) {
+      if (event === 'appStateChange') appStateChange = handler;
+    },
+  },
+}));
+vi.mock('$lib/plugins/eigenAudio', () => ({ EigenAudio: { listChunks, readChunk } }));
 vi.mock('./chunkQueue', () => ({ chunkQueue: { init: vi.fn() } }));
 vi.mock('./mockRecorderApi', () => ({ mockRecorderApi: {} }));
 vi.mock('./pcmCapture', () => ({ PcmCapture: vi.fn() }));
 vi.mock('./liveStreamClient', () => ({ LiveStreamClient: vi.fn() }));
-vi.mock('$lib/platform', () => ({ isNative: () => true, isIOS: () => false }));
+vi.mock('$lib/platform', () => ({ isNative: () => true, isIOS: () => ios }));
 vi.mock('./audioEngine', () => ({ getAudioEngine: () => 'native' }));
 vi.mock('./audioRecorder', () => ({ AudioRecorder: vi.fn(), getSupportedMimeType: () => 'audio/webm' }));
 vi.mock('./nativeAudioRecorder', () => ({
@@ -134,7 +145,11 @@ async function statuses(id = 'local') {
 beforeEach(() => {
   vi.useFakeTimers();
   authenticated = true;
+  ios = false;
+  appStateChange = undefined;
   vi.clearAllMocks();
+  listChunks.mockReset().mockResolvedValue({ chunks: [] });
+  readChunk.mockReset();
   create.mockReset().mockResolvedValue({ id: 'new', room_id: 'new-room' });
   register.mockReset().mockResolvedValue({ id: 'new-dev' });
   attach.mockReset().mockResolvedValue(undefined);
@@ -778,5 +793,153 @@ describe('one startup repair before any retry', () => {
     const { repairSessions } = await import('./sessionRepair');
     await repairSessions(id => id === 'local');
     expect(await storage.getSession('local')).toEqual(original);
+  });
+});
+
+describe('lost audio and full storage', () => {
+  async function lostMiddleChunk(issue: 'audio_missing' | 'audio_write_failed') {
+    await seed();
+    blobs.delete('c1');
+    if (issue === 'audio_write_failed') chunks.delete('c1');
+    const original = (await storage.getSession('local'))!;
+    await storage.saveSession({
+      ...original, knowledge_session_id: null, device_id: null, room_id: null, mode: 'offline',
+      metadata: {
+        ...original.metadata, [issue]: true, deferred_visit: true, recorded_offline: true,
+        ...(ios ? { native_capture: true, native_failed_indexes: [1] } : {}),
+      },
+    });
+  }
+
+  it.each(['audio_missing', 'audio_write_failed'] as const)(
+    'waits for consent on %s and sends the surviving audio once, including chunks after the gap',
+    async issue => {
+      await lostMiddleChunk(issue);
+      const { recorderStore: store } = await loadStore();
+      await store.init();
+      await store.autoSyncPending();
+      expect(create).not.toHaveBeenCalled();
+      expect(trace).toEqual([]);
+      expect(await storage.getSession('local')).toMatchObject({
+        status: 'stopped_local', metadata: { [issue]: true },
+      });
+
+      await store.loadSession('local');
+      expect(await store.mockUpload('local')).toBe(true);
+      expect(create.mock.calls[0][0].metadata_json.audio_incomplete).toBe(true);
+      expect(trace).toEqual([0, 2, 'stop', 'synced']);
+      expect(await Promise.all(upload.mock.calls.map(([chunk]) => chunk.blob.text()))).toEqual(['0', '2']);
+      expect(stop).toHaveBeenCalledWith('new', 'new-dev');
+      const sent = { status: 'synced', metadata: { audio_incomplete: true, backend_stop_pending: false } };
+      expect(get(store).currentSession).toMatchObject(sent);
+      expect(await storage.getSession('local')).toMatchObject(sent);
+      const saved = await storage.getChunksMeta('local');
+      expect(saved.filter(c => c.status === 'uploaded').map(c => c.chunk_index)).toEqual([0, 2]);
+
+      const { recorderStore: restart } = await loadStore();
+      await restart.init();
+      await restart.autoSyncPending();
+      await restart.loadSession('local');
+      expect(get(restart).currentSession).toMatchObject(sent);
+      expect(await storage.getAllSessions()).toMatchObject([sent]);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(trace).toEqual([0, 2, 'stop', 'synced']);
+    },
+  );
+
+  it('detects a lost blob before creation, then waits for a new gesture if the partial stop fails', async () => {
+    await seed();
+    const original = (await storage.getSession('local'))!;
+    await storage.saveSession({ ...original, knowledge_session_id: null, device_id: null, room_id: null });
+    blobs.delete('c1');
+    const { recorderStore: store } = await loadStore();
+    await store.autoSyncPending();
+    expect((await storage.getSession('local'))?.metadata.audio_missing).toBe(true);
+    expect(create).not.toHaveBeenCalled();
+    stop.mockRejectedValueOnce(new Error('refused'));
+    expect(await store.mockUpload('local')).toBe(false);
+    expect(create.mock.calls[0][0].metadata_json.audio_incomplete).toBe(true);
+    expect(trace).toEqual([0, 2, 'stop']);
+    const { recorderStore: restart } = await loadStore();
+    await restart.init();
+    await restart.autoSyncPending();
+    expect(trace).toEqual([0, 2, 'stop']);
+    expect(await restart.mockUpload('local')).toBe(true);
+    expect(trace).toEqual([0, 2, 'stop', 'stop', 'synced']);
+    expect((await storage.getSession('local'))?.metadata.audio_incomplete).toBe(true);
+    expect(await statuses()).toEqual(['uploaded', 'saved', 'uploaded']);
+  });
+
+  it('restores a failed iPhone block from disk before sending a complete visit automatically', async () => {
+    ios = true;
+    await lostMiddleChunk('audio_write_failed');
+    listChunks.mockResolvedValue({
+      chunks: [0, 1, 2].map(index => ({
+        index, startMs: 5000 * index, endMs: 5000 * (index + 1),
+        sizeBytes: 1, mimeType: 'audio/mp4', isStereo: false,
+      })),
+    });
+    readChunk.mockResolvedValue({ base64: btoa('1') });
+    const { recorderStore: store } = await loadStore();
+    await store.init();
+    await store.autoSyncPending();
+    expect(readChunk).toHaveBeenCalledTimes(1);
+    expect(readChunk).toHaveBeenCalledWith({ sessionId: 'local', index: 1 });
+    expect(readChunk.mock.invocationCallOrder[0]).toBeLessThan(create.mock.invocationCallOrder[0]);
+    expect(create.mock.calls[0][0].metadata_json.audio_incomplete).not.toBe(true);
+    expect(trace).toEqual([0, 1, 2, 'stop', 'synced']);
+    const restored = (await storage.getChunksMeta('local'))[1];
+    expect(restored).toMatchObject({ chunk_index: 1, status: 'uploaded' });
+    expect(await (await storage.getChunkBlob(restored.local_chunk_id))?.text()).toBe('1');
+    const saved = (await storage.getSession('local'))!;
+    expect(saved.status).toBe('synced');
+    expect(saved.metadata.audio_write_failed).not.toBe(true);
+    expect(saved.metadata.audio_incomplete).not.toBe(true);
+  });
+
+  it('shows the end screen on quota failure and retries the session write offline on foreground', async () => {
+    vi.stubGlobal('window', new EventTarget());
+    const { recorderStore: store } = await loadStore();
+    await store.init();
+    const id = await store.createSession({
+      title: 'Visit', session_type: 'field_visit', knowledge_session_id: null,
+      subject: '', agenda: '', participants: [], location_label: null,
+    });
+    store.setSyncMode('local');
+    window.dispatchEvent(new Event('offline'));
+    await store.startRecording();
+    const persist = storage.saveSession;
+    const full = vi.spyOn(storage, 'saveSession').mockImplementation(async session => {
+      if (session.status === 'stopped_local') throw new DOMException('Full', 'QuotaExceededError');
+      await persist(session);
+    });
+    try {
+      await store.stopRecording();
+      expect(get(store)).toMatchObject({
+        state: 'stopped_local', savingStep: null,
+        currentSession: { local_session_id: id, status: 'stopped_local', metadata: { storage_write_failed: true } },
+      });
+      expect((await storage.getSession(id))?.status).toBe('recording_offline');
+      expect(await statuses(id)).toEqual(['saved', 'saved', 'saved']);
+    } finally {
+      full.mockRestore();
+    }
+
+    await vi.dynamicImportSettled();
+    expect(appStateChange).toBeDefined();
+    appStateChange!({ isActive: true });
+    await vi.advanceTimersByTimeAsync(0);
+    const saved = (await storage.getSession(id))!;
+    expect(saved).toMatchObject({
+      status: 'stopped_local', duration_ms: 90_000, ended_at: expect.any(String),
+      metadata: { send_on_gesture: true },
+    });
+    expect(saved.metadata.storage_write_failed).not.toBe(true);
+    expect(get(store).currentSession?.metadata.storage_write_failed).not.toBe(true);
+    window.dispatchEvent(new Event('online'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await storage.getSession(id)).toEqual(saved);
+    expect(create).not.toHaveBeenCalled();
+    expect(trace).toEqual([]);
   });
 });
